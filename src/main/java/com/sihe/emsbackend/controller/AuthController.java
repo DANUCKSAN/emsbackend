@@ -29,7 +29,7 @@ public class AuthController {
             MfaChallengeResponse challenge = mfaService.createChallengeForUser(user);
             return ResponseEntity.ok(challenge);
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body(e.getMessage());
+            return ResponseEntity.status(401).body(e.getMessage());
         }
     }
 

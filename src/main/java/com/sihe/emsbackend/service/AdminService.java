@@ -29,7 +29,7 @@ public class AdminService {
 
     public Admin login(LoginRequest loginRequest) {
         Admin admin = adminRepository.findByEmail(loginRequest.getEmail())
-                .orElseThrow(() -> new UserNotFoundException("Admin not found"));
+                .orElseThrow(() -> new InvalidCredentialsException("Invalid email or password"));
 
         if (!encoder.matches(loginRequest.getPassword(), admin.getPassword())) {
             throw new InvalidCredentialsException("Invalid email or password");

@@ -25,7 +25,7 @@ public class EventService {
 
     // Get all events
     public List<Event> getAllEvents() {
-        return eventRepository.findByStatus("ACTIVE");
+        return eventRepository.findByApprovalStatusAndStatus("APPROVED", "ACTIVE");
     }
 
     // Get events by host

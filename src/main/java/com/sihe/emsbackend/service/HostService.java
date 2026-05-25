@@ -58,7 +58,7 @@ public class HostService {
 
     public Host loginOrThrow(String email, String rawPassword) {
         Host host = hostRepository.findByEmail(email)
-                .orElseThrow(() -> new UserNotFoundException("Host not found"));
+                .orElseThrow(() -> new InvalidCredentialsException("Invalid email or password"));
 
         if (!passwordEncoder.matches(rawPassword, host.getPassword())) {
             throw new InvalidCredentialsException("Invalid email or password");
