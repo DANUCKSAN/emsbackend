@@ -28,9 +28,9 @@ public class Host {
     private String eventCategory;
     private String approvalStatus;
 
-    @JsonIgnore
+   
     private String password;
-    @JsonIgnore
+   
     public String getPassword() {
         return password;
     }
