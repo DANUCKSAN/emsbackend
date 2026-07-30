@@ -3,6 +3,7 @@ package com.sihe.emsbackend.model;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 
 import java.time.LocalDateTime;
 
@@ -19,7 +20,11 @@ public class MfaChallenge {
     private String codeHash;
     private LocalDateTime expiresAt;
     private boolean consumed;
+    private int failedAttempts;
     private LocalDateTime createdAt;
+
+    @Version
+    private long version;
 
     public String getId() {
         return id;
@@ -77,11 +82,27 @@ public class MfaChallenge {
         this.consumed = consumed;
     }
 
+    public int getFailedAttempts() {
+        return failedAttempts;
+    }
+
+    public void setFailedAttempts(int failedAttempts) {
+        this.failedAttempts = failedAttempts;
+    }
+
     public LocalDateTime getCreatedAt() {
         return createdAt;
     }
 
     public void setCreatedAt(LocalDateTime createdAt) {
         this.createdAt = createdAt;
+    }
+
+    public long getVersion() {
+        return version;
+    }
+
+    public void setVersion(long version) {
+        this.version = version;
     }
 }

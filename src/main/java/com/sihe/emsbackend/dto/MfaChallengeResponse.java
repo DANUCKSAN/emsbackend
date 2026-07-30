@@ -8,7 +8,6 @@ public class MfaChallengeResponse {
     private String deliveryMode;
     private String maskedEmail;
     private String message;
-    private String demoCode;
 
     public MfaChallengeResponse() {
     }
@@ -18,15 +17,13 @@ public class MfaChallengeResponse {
             LocalDateTime expiresAt,
             String deliveryMode,
             String maskedEmail,
-            String message,
-            String demoCode
+            String message
     ) {
         this.challengeId = challengeId;
         this.expiresAt = expiresAt;
         this.deliveryMode = deliveryMode;
         this.maskedEmail = maskedEmail;
         this.message = message;
-        this.demoCode = demoCode;
     }
 
     public String getChallengeId() {
@@ -69,11 +66,4 @@ public class MfaChallengeResponse {
         this.message = message;
     }
 
-    public String getDemoCode() {
-        return demoCode;
-    }
-
-    public void setDemoCode(String demoCode) {
-        this.demoCode = demoCode;
-    }
 }

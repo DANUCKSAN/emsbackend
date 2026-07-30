@@ -4,33 +4,40 @@ import com.sihe.emsbackend.model.Event;
 import com.sihe.emsbackend.model.Review;
 import com.sihe.emsbackend.model.User;
 import com.sihe.emsbackend.repository.EventRepository;
+import com.sihe.emsbackend.repository.BookingRepository;
 import com.sihe.emsbackend.repository.ReviewRepository;
 import com.sihe.emsbackend.repository.UserRepository;
+import com.sihe.emsbackend.security.AuthenticatedPrincipal;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
 @RestController
 @RequestMapping("/api/reviews")
-@CrossOrigin(origins = "http://localhost:3000")
 public class ReviewController {
 
     private final ReviewRepository reviewRepository;
     private final EventRepository eventRepository;
     private final UserRepository userRepository;
+    private final BookingRepository bookingRepository;
 
     public ReviewController(
             ReviewRepository reviewRepository,
             EventRepository eventRepository,
-            UserRepository userRepository
+            UserRepository userRepository,
+            BookingRepository bookingRepository
     ) {
         this.reviewRepository = reviewRepository;
         this.eventRepository = eventRepository;
         this.userRepository = userRepository;
+        this.bookingRepository = bookingRepository;
     }
 
     @GetMapping("/event/{eventId}")
@@ -44,7 +51,11 @@ public class ReviewController {
     }
 
     @GetMapping("/host/{hostId}")
-    public ResponseEntity<List<ReviewResponse>> getHostReviews(@PathVariable Long hostId) {
+    public ResponseEntity<List<ReviewResponse>> getHostReviews(Authentication authentication, @PathVariable Long hostId) {
+        AuthenticatedPrincipal principal = requireHost(authentication);
+        if (!principal.getId().equals(hostId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         return ResponseEntity.ok(
                 reviewRepository.findByEventHostIdOrderByCreatedAtDesc(hostId)
                         .stream()
@@ -64,9 +75,10 @@ public class ReviewController {
     }
 
     @PostMapping
-    public ResponseEntity<?> createReview(@RequestBody CreateReviewRequest request) {
+    public ResponseEntity<?> createReview(Authentication authentication, @RequestBody CreateReviewRequest request) {
+        AuthenticatedPrincipal principal = requireUser(authentication);
         Optional<Event> optEvent = eventRepository.findById(request.getEventId());
-        Optional<User> optUser = userRepository.findById(request.getUserId());
+        Optional<User> optUser = userRepository.findById(principal.getId());
 
         if (optEvent.isEmpty() || optUser.isEmpty()) {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Invalid event or user");
@@ -80,8 +92,29 @@ public class ReviewController {
             return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Review comment is required");
         }
 
+        if (request.getComment().trim().length() > 1500) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Review comment must be 1500 characters or fewer");
+        }
+
+        Event event = optEvent.get();
+        if (event.getDate() == null || !event.getDate().isBefore(LocalDate.now())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body("Reviews can be submitted after the event");
+        }
+
+        if (!bookingRepository.existsByEventIdAndUserIdAndStatusIn(
+                event.getId(),
+                principal.getId(),
+                List.of("CONFIRMED")
+        )) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("Only verified attendees can review this event");
+        }
+
+        if (reviewRepository.existsByEventIdAndUserId(event.getId(), principal.getId())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body("You have already reviewed this event");
+        }
+
         Review review = new Review();
-        review.setEvent(optEvent.get());
+        review.setEvent(event);
         review.setUser(optUser.get());
         review.setRating(request.getRating());
         review.setComment(request.getComment().trim());
@@ -90,7 +123,8 @@ public class ReviewController {
     }
 
     @PatchMapping("/{reviewId}/reply")
-    public ResponseEntity<?> replyToReview(@PathVariable Long reviewId, @RequestBody ReplyRequest request) {
+    public ResponseEntity<?> replyToReview(Authentication authentication, @PathVariable Long reviewId, @RequestBody ReplyRequest request) {
+        AuthenticatedPrincipal principal = requireHost(authentication);
         Optional<Review> optReview = reviewRepository.findById(reviewId);
         if (optReview.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Review not found");
@@ -101,8 +135,15 @@ public class ReviewController {
         }
 
         Review review = optReview.get();
+        if (review.getEvent().getHost() == null
+                || !review.getEvent().getHost().getId().equals(principal.getId())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("You cannot reply to this review");
+        }
+        if (request.getHostReply().trim().length() > 1500) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Reply must be 1500 characters or fewer");
+        }
         review.setHostReply(request.getHostReply().trim());
-        review.setRepliedAt(LocalDateTime.now());
+        review.setRepliedAt(LocalDateTime.now(ZoneOffset.UTC));
 
         return ResponseEntity.ok(toResponse(reviewRepository.save(review)));
     }
@@ -120,21 +161,17 @@ public class ReviewController {
                 review.getHostReply(),
                 review.getCreatedAt(),
                 review.getRepliedAt(),
-                reviewerName.isBlank() ? "Guest user" : reviewerName,
-                review.getUser().getEmail()
+                reviewerName.isBlank() ? "Event attendee" : reviewerName
         );
     }
 
     public static class CreateReviewRequest {
         private Long eventId;
-        private Long userId;
         private Integer rating;
         private String comment;
 
         public Long getEventId() { return eventId; }
         public void setEventId(Long eventId) { this.eventId = eventId; }
-        public Long getUserId() { return userId; }
-        public void setUserId(Long userId) { this.userId = userId; }
         public Integer getRating() { return rating; }
         public void setRating(Integer rating) { this.rating = rating; }
         public String getComment() { return comment; }
@@ -158,10 +195,9 @@ public class ReviewController {
         private LocalDateTime createdAt;
         private LocalDateTime repliedAt;
         private String reviewerName;
-        private String reviewerEmail;
 
         public ReviewResponse(Long id, Long eventId, String eventTitle, Integer rating, String comment, String hostReply,
-                              LocalDateTime createdAt, LocalDateTime repliedAt, String reviewerName, String reviewerEmail) {
+                              LocalDateTime createdAt, LocalDateTime repliedAt, String reviewerName) {
             this.id = id;
             this.eventId = eventId;
             this.eventTitle = eventTitle;
@@ -171,7 +207,6 @@ public class ReviewController {
             this.createdAt = createdAt;
             this.repliedAt = repliedAt;
             this.reviewerName = reviewerName;
-            this.reviewerEmail = reviewerEmail;
         }
 
         public Long getId() { return id; }
@@ -183,6 +218,23 @@ public class ReviewController {
         public LocalDateTime getCreatedAt() { return createdAt; }
         public LocalDateTime getRepliedAt() { return repliedAt; }
         public String getReviewerName() { return reviewerName; }
-        public String getReviewerEmail() { return reviewerEmail; }
+    }
+
+    private AuthenticatedPrincipal requireUser(Authentication authentication) {
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof AuthenticatedPrincipal principal)
+                || !"USER".equals(principal.getType())) {
+            throw new SecurityException("A customer account is required");
+        }
+        return principal;
+    }
+
+    private AuthenticatedPrincipal requireHost(Authentication authentication) {
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof AuthenticatedPrincipal principal)
+                || !"HOST".equals(principal.getType())) {
+            throw new SecurityException("A host account is required");
+        }
+        return principal;
     }
 }

@@ -1,0 +1,162 @@
+name: Backend release image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-release-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4@sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb
+        env:
+          MYSQL_DATABASE: eventhub_release
+          MYSQL_USER: eventhub_release
+          MYSQL_PASSWORD: eventhub-release-password
+          MYSQL_ROOT_PASSWORD: eventhub-release-root-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ueventhub_release -peventhub-release-password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Validate publish source
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" && ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release images may only be published from main or a semantic v* tag." >&2
+            exit 1
+          fi
+      - name: Verify release tag
+        if: ${{ github.event_name == 'release' }}
+        run: |
+          project_version="$(./mvnw -B -ntp help:evaluate -Dexpression=project.version -q -DforceStdout)"
+          test "v${project_version}" = "${GITHUB_REF_NAME}"
+      - name: Verify application
+        run: ./mvnw -B -ntp clean verify
+      - name: Verify release artifact against MySQL
+        env:
+          PORT: '18080'
+          SPRING_PROFILES_ACTIVE: prod
+          DEPLOYMENT_ENVIRONMENT: staging
+          DATABASE_URL: jdbc:mysql://127.0.0.1:3306/eventhub_release?sslMode=PREFERRED&allowPublicKeyRetrieval=true&serverTimezone=UTC
+          DATABASE_USERNAME: eventhub_release
+          DATABASE_PASSWORD: eventhub-release-password
+          FRONTEND_URL: https://eventhub.example
+          CORS_ALLOWED_ORIGINS: https://eventhub.example
+          MAIL_ENABLED: 'true'
+          MAIL_FROM: no-reply@eventhub.example
+          MAIL_HOST: smtp.eventhub.example
+          MAIL_USERNAME: release-user
+          MAIL_PASSWORD: release-password
+          MAIL_SMTP_AUTH: 'true'
+          MAIL_STARTTLS_ENABLED: 'true'
+          MAIL_STARTTLS_REQUIRED: 'true'
+          STRIPE_SECRET_KEY: sk_test_release_not_a_real_key
+          STRIPE_WEBHOOK_SECRET: whsec_release_not_a_real_secret
+          STRIPE_CURRENCY: aud
+          STRIPE_CHECKOUT_EXPIRATION_MINUTES: '35'
+          AUTH_RATE_LIMIT_ENABLED: 'true'
+        run: |
+          java -jar target/eventhub-api.jar > application.log 2>&1 &
+          application_pid=$!
+          trap 'kill "$application_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:18080/actuator/health/readiness > /dev/null; then
+              exit 0
+            fi
+            if ! kill -0 "$application_pid" 2>/dev/null; then
+              sed -n '1,240p' application.log
+              exit 1
+            fi
+            sleep 2
+          done
+          sed -n '1,240p' application.log
+          exit 1
+      - name: Upload release smoke log
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: backend-release-smoke-log-${{ github.run_id }}
+          path: application.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image: ${{ steps.image.outputs.name }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve lowercase image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.image.outputs.name }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=${{ github.event.release.tag_name }},enable=${{ github.event_name == 'release' }}
+      - name: Build and publish immutable image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Record immutable image
+        run: echo "Published ${{ steps.image.outputs.name }}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"

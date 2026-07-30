@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Event Management System Backend
 
 A complete **Event Management System Backend** built with **Spring Boot**, **Java**, **MySQL**, **Spring Data JPA**, **Spring Security**, and **Spring Mail**.
@@ -914,3 +915,52 @@ GitHub: DANUCKSAN
 ## License
 
 This project is open-source and available for learning, portfolio, and demonstration purposes.
+=======
+# EventHub API
+
+Spring Boot 3 API for the EventHub event management platform. It provides
+customer, host, and administrator authentication with email MFA; event and seat
+inventory management; bookings and reviews; Stripe-hosted Checkout; signed
+webhook processing; cancellations and refunds; and operational health probes.
+
+## Local development
+
+Copy `.env.example` to an ignored local environment file. The committed local
+Compose stack provides MySQL on `127.0.0.1:3307` and Mailpit SMTP on port `1025`;
+captured MFA messages are visible at `http://127.0.0.1:8025`.
+
+```bash
+cp .env.example .env
+docker compose -f compose.local.yaml up -d
+./mvnw test
+./mvnw spring-boot:run
+```
+
+Flyway migrates the empty local database before Hibernate validates it.
+Automated unit tests use an isolated H2 database; CI also performs a fresh MySQL
+startup smoke test. Do not point the application at a legacy Hibernate-managed
+schema until following the reviewed upgrade procedure below.
+
+The API listens on port `8080` by default. Health endpoints are available at
+`/actuator/health`, `/actuator/health/liveness`, and
+`/actuator/health/readiness`.
+
+## Production
+
+Build the non-root container with:
+
+```bash
+docker build --tag eventhub-api .
+```
+
+Production uses the `prod` Spring profile, versioned Flyway migrations, schema
+validation, exact CORS origins, real SMTP delivery, and backend-only Stripe
+credentials. First use the
+[`environment ownership matrix`](docs/ENVIRONMENT_MATRIX.md) to separate local,
+CI, staging, and production values and configure protected GitHub Environments.
+Then see the
+[`environment setup guide`](docs/ENVIRONMENT_SETUP.md) for the complete variable
+inventory and how to obtain each value, then use the
+[`docs/PRODUCTION_DEPLOYMENT.md`](docs/PRODUCTION_DEPLOYMENT.md) for the full
+configuration, migration, webhook, deployment, and smoke-test process.
+>>>>>>> 992f5f9 (production-ready-stripe-integration)

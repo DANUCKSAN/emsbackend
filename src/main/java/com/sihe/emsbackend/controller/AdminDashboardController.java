@@ -6,9 +6,12 @@ import com.sihe.emsbackend.model.User;
 import com.sihe.emsbackend.repository.EventRepository;
 import com.sihe.emsbackend.repository.HostRepository;
 import com.sihe.emsbackend.repository.UserRepository;
+import com.sihe.emsbackend.service.AuthSessionService;
+import com.sihe.emsbackend.service.MfaService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Comparator;
 import java.util.List;
@@ -17,17 +20,26 @@ import java.util.Optional;
 
 @RestController
 @RequestMapping("/api/admin/dashboard")
-@CrossOrigin(origins = "http://localhost:3000")
 public class AdminDashboardController {
 
     private final UserRepository userRepository;
     private final HostRepository hostRepository;
     private final EventRepository eventRepository;
+    private final AuthSessionService authSessionService;
+    private final MfaService mfaService;
 
-    public AdminDashboardController(UserRepository userRepository, HostRepository hostRepository, EventRepository eventRepository) {
+    public AdminDashboardController(
+            UserRepository userRepository,
+            HostRepository hostRepository,
+            EventRepository eventRepository,
+            AuthSessionService authSessionService,
+            MfaService mfaService
+    ) {
         this.userRepository = userRepository;
         this.hostRepository = hostRepository;
         this.eventRepository = eventRepository;
+        this.authSessionService = authSessionService;
+        this.mfaService = mfaService;
     }
 
     @GetMapping
@@ -60,27 +72,41 @@ public class AdminDashboardController {
     }
 
     @PatchMapping("/users/{id}/approval")
+    @Transactional
     public ResponseEntity<?> updateUserApproval(@PathVariable Long id, @RequestBody ApprovalRequest request) {
-        Optional<User> optionalUser = userRepository.findById(id);
+        Optional<User> optionalUser = userRepository.findByIdForUpdate(id);
         if (optionalUser.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("User not found");
         }
 
         User user = optionalUser.get();
-        user.setApprovalStatus(normalizeApproval(request.getApprovalStatus()));
-        return ResponseEntity.ok(userRepository.save(user));
+        String approval = normalizeApproval(request.getApprovalStatus());
+        user.setApprovalStatus(approval);
+        User saved = userRepository.save(user);
+        if (!"APPROVED".equals(approval)) {
+            mfaService.consumeActiveChallenges("USER", user.getId());
+            authSessionService.revokePrincipalSessions("USER", user.getId());
+        }
+        return ResponseEntity.ok(saved);
     }
 
     @PatchMapping("/hosts/{id}/approval")
+    @Transactional
     public ResponseEntity<?> updateHostApproval(@PathVariable Long id, @RequestBody ApprovalRequest request) {
-        Optional<Host> optionalHost = hostRepository.findById(id);
+        Optional<Host> optionalHost = hostRepository.findByIdForUpdate(id);
         if (optionalHost.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Host not found");
         }
 
         Host host = optionalHost.get();
-        host.setApprovalStatus(normalizeApproval(request.getApprovalStatus()));
-        return ResponseEntity.ok(hostRepository.save(host));
+        String approval = normalizeApproval(request.getApprovalStatus());
+        host.setApprovalStatus(approval);
+        Host saved = hostRepository.save(host);
+        if (!"APPROVED".equals(approval)) {
+            mfaService.consumeActiveChallenges("HOST", host.getId());
+            authSessionService.revokePrincipalSessions("HOST", host.getId());
+        }
+        return ResponseEntity.ok(saved);
     }
 
     @PatchMapping("/events/{id}/approval")

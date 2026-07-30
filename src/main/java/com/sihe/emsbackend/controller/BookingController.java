@@ -1,4 +1,3 @@
-// src/main/java/com/sihe/emsbackend/controller/BookingController.java
 package com.sihe.emsbackend.controller;
 
 import com.sihe.emsbackend.model.Booking;
@@ -7,141 +6,136 @@ import com.sihe.emsbackend.model.User;
 import com.sihe.emsbackend.repository.BookingRepository;
 import com.sihe.emsbackend.repository.EventRepository;
 import com.sihe.emsbackend.repository.UserRepository;
+import com.sihe.emsbackend.security.AuthenticatedPrincipal;
 import com.sihe.emsbackend.service.SeatLayoutService;
-import org.springframework.beans.factory.annotation.Autowired;
+import com.sihe.emsbackend.service.StripePaymentService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Optional;
 
 @RestController
 @RequestMapping("/api/bookings")
-@CrossOrigin(origins = "http://localhost:3000")
 public class BookingController {
 
-    @Autowired
-    private BookingRepository bookingRepository;
+    private final BookingRepository bookingRepository;
+    private final EventRepository eventRepository;
+    private final UserRepository userRepository;
+    private final SeatLayoutService seatLayoutService;
+    private final StripePaymentService stripePaymentService;
 
-    @Autowired
-    private EventRepository eventRepository;
+    public BookingController(
+            BookingRepository bookingRepository,
+            EventRepository eventRepository,
+            UserRepository userRepository,
+            SeatLayoutService seatLayoutService,
+            StripePaymentService stripePaymentService
+    ) {
+        this.bookingRepository = bookingRepository;
+        this.eventRepository = eventRepository;
+        this.userRepository = userRepository;
+        this.seatLayoutService = seatLayoutService;
+        this.stripePaymentService = stripePaymentService;
+    }
 
-    @Autowired
-    private UserRepository userRepository;
-
-    @Autowired
-    private SeatLayoutService seatLayoutService;
-
-    @PostMapping
-    @Transactional // CRITICAL: Ensures atomic operation (prevents partial updates)
-    public ResponseEntity<?> createBooking(@RequestBody BookingRequest request) {
-
-        Optional<Event> optEvent = eventRepository.findById(request.getEventId());
-        Optional<User> optUser = userRepository.findById(request.getUserId());
-
-        if (optEvent.isEmpty() || optUser.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Invalid event or user");
-        }
-
-        Event event = optEvent.get();
-        User user = optUser.get();
-        List<String> assignedSeats;
-
-        // Validate Quantity
-        if (request.getQuantity() <= 0) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body("Quantity must be at least 1");
-        }
-
+    @GetMapping("/me")
+    public ResponseEntity<?> getMyBookings(Authentication authentication) {
         try {
-            assignedSeats = seatLayoutService.assignRequestedSeats(
-                    event,
-                    request.getQuantity(),
-                    request.getSelectedSeats()
+            AuthenticatedPrincipal principal = requireUser(authentication);
+            User user = userRepository.findById(principal.getId())
+                    .orElseThrow(() -> new IllegalArgumentException("User account not found"));
+            return ResponseEntity.ok(
+                    bookingRepository.findByUserOrderByCreatedAtDesc(user).stream()
+                            .map(this::toBookingResponse)
+                            .toList()
             );
-        } catch (IllegalArgumentException ex) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(ex.getMessage());
+        } catch (IllegalArgumentException exception) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(exception.getMessage());
         }
-
-        // 1. Update Event Inventory
-        event.setTicketQuantity(event.getTicketQuantity() - assignedSeats.size());
-        eventRepository.save(event);
-
-        // 2. Create and Save Booking
-        Booking booking = new Booking();
-        booking.setEvent(event);
-        booking.setUser(user);
-        booking.setQuantity(assignedSeats.size());
-        booking.setSeatNumbers(String.join(",", assignedSeats));
-
-        // Calculate total price on backend for security
-        booking.setTotalPrice(event.getTicketPrice() * assignedSeats.size());
-
-        bookingRepository.save(booking);
-
-        return ResponseEntity.ok(toBookingResponse(booking));
     }
 
     @GetMapping("/user/{userId}")
-    public ResponseEntity<?> getBookingsByUser(@PathVariable Long userId) {
-        return userRepository.findById(userId)
-                .map(user -> ResponseEntity.ok(bookingRepository.findByUser(user)))
-                .orElse(ResponseEntity.status(HttpStatus.NOT_FOUND).build());
+    public ResponseEntity<?> getBookingsByUser(
+            Authentication authentication,
+            @PathVariable Long userId
+    ) {
+        AuthenticatedPrincipal principal = requireUser(authentication);
+        if (!principal.getId().equals(userId)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("You cannot access another user's bookings");
+        }
+        return getMyBookings(authentication);
     }
 
     @GetMapping("/layout/{eventId}")
     public ResponseEntity<Object> getSeatLayout(@PathVariable Long eventId) {
         return eventRepository.findById(eventId)
+                .filter(event -> "APPROVED".equalsIgnoreCase(event.getApprovalStatus()))
+                .filter(event -> "ACTIVE".equalsIgnoreCase(event.getStatus()))
+                .filter(event -> event.getDate() != null && !event.getDate().isBefore(LocalDate.now()))
                 .<ResponseEntity<Object>>map(event -> ResponseEntity.ok(seatLayoutService.buildSeatLayout(event)))
                 .orElse(ResponseEntity.status(HttpStatus.NOT_FOUND).body("Event not found"));
     }
 
     @GetMapping("/{bookingId}")
-    public ResponseEntity<Object> getBookingById(@PathVariable Long bookingId) {
-        Optional<Booking> optBooking = bookingRepository.findById(bookingId);
-
-        if (optBooking.isEmpty()) {
+    public ResponseEntity<?> getBookingById(
+            Authentication authentication,
+            @PathVariable Long bookingId
+    ) {
+        AuthenticatedPrincipal principal = requireUser(authentication);
+        Booking booking = bookingRepository.findById(bookingId).orElse(null);
+        if (booking == null) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Booking not found");
         }
-
-        return ResponseEntity.ok(toBookingResponse(optBooking.get()));
+        if (!booking.getUser().getId().equals(principal.getId())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("You cannot access this booking");
+        }
+        return ResponseEntity.ok(toBookingResponse(booking));
     }
 
     @DeleteMapping("/{bookingId}")
-    @Transactional
-    public ResponseEntity<String> cancelBooking(@PathVariable Long bookingId) {
-        Optional<Booking> optBooking = bookingRepository.findById(bookingId);
-
-        if (optBooking.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Booking not found");
+    public ResponseEntity<?> cancelBooking(
+            Authentication authentication,
+            @PathVariable Long bookingId,
+            @RequestParam(required = false) String reason
+    ) {
+        try {
+            AuthenticatedPrincipal principal = requireUser(authentication);
+            Booking booking = stripePaymentService.cancelAndRefundUser(
+                    bookingId,
+                    principal.getId(),
+                    reason
+            );
+            return ResponseEntity.ok(toBookingResponse(booking));
+        } catch (SecurityException exception) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(exception.getMessage());
+        } catch (IllegalArgumentException exception) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(exception.getMessage());
+        } catch (IllegalStateException exception) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(exception.getMessage());
+        } catch (StripePaymentService.PaymentProviderException exception) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(exception.getMessage());
         }
-
-        Booking booking = optBooking.get();
-        Event event = booking.getEvent();
-
-        if ("CONFIRMED".equalsIgnoreCase(booking.getStatus())) {
-            event.setTicketQuantity(event.getTicketQuantity() + booking.getQuantity());
-            eventRepository.save(event);
-        }
-
-        booking.setStatus("CANCELLED");
-        booking.setRefundStatus("PENDING");
-        booking.setRefundAmount(booking.getTotalPrice());
-        booking.setNotificationMessage("Your booking was cancelled. Refund is now pending review.");
-        booking.setCancelledAt(LocalDateTime.now());
-        bookingRepository.save(booking);
-
-        return ResponseEntity.ok("Booking cancelled successfully");
     }
 
-    private BookingResponse toBookingResponse(Booking booking) {
+    public BookingResponse toBookingResponse(Booking booking) {
         Event event = booking.getEvent();
         User user = booking.getUser();
-
+        EventSummary eventSummary = new EventSummary(
+                event.getId(),
+                event.getTitle(),
+                event.getCategory(),
+                event.getDate(),
+                event.getLocation(),
+                event.getImageUrl()
+        );
         return new BookingResponse(
                 booking.getId(),
+                booking.getReference(),
+                eventSummary,
                 event.getId(),
                 event.getTitle(),
                 event.getCategory(),
@@ -149,7 +143,7 @@ public class BookingController {
                 event.getLocation(),
                 event.getImageUrl(),
                 booking.getQuantity(),
-                event.getTicketPrice(),
+                booking.getUnitPrice() == null ? event.getTicketPrice() : booking.getUnitPrice(),
                 booking.getTotalPrice(),
                 event.getTicketQuantity(),
                 booking.getCreatedAt(),
@@ -157,99 +151,55 @@ public class BookingController {
                 user.getLastName(),
                 user.getEmail(),
                 booking.getStatus(),
+                booking.getPaymentStatus(),
+                booking.getRefundStatus(),
+                booking.getRefundAmount(),
+                booking.getNotificationMessage(),
                 booking.getSeatNumberList()
         );
     }
 
-    public static class BookingRequest {
-        private Long eventId;
-        private Long userId;
-        private Integer quantity;
-        private List<String> selectedSeats;
-
-        public Long getEventId() { return eventId; }
-        public void setEventId(Long eventId) { this.eventId = eventId; }
-        public Long getUserId() { return userId; }
-        public void setUserId(Long userId) { this.userId = userId; }
-        public Integer getQuantity() { return quantity; }
-        public void setQuantity(Integer quantity) { this.quantity = quantity; }
-        public List<String> getSelectedSeats() { return selectedSeats; }
-        public void setSelectedSeats(List<String> selectedSeats) { this.selectedSeats = selectedSeats; }
-    }
-
-    public static class BookingResponse {
-        private Long bookingId;
-        private Long eventId;
-        private String eventTitle;
-        private String category;
-        private Object eventDate;
-        private String location;
-        private String imageUrl;
-        private Integer quantity;
-        private Double ticketPrice;
-        private Double totalPrice;
-        private Integer remainingTickets;
-        private Object bookedAt;
-        private String firstName;
-        private String lastName;
-        private String email;
-        private String status;
-        private List<String> selectedSeats;
-
-        public BookingResponse(
-                Long bookingId,
-                Long eventId,
-                String eventTitle,
-                String category,
-                Object eventDate,
-                String location,
-                String imageUrl,
-                Integer quantity,
-                Double ticketPrice,
-                Double totalPrice,
-                Integer remainingTickets,
-                Object bookedAt,
-                String firstName,
-                String lastName,
-                String email,
-                String status,
-                List<String> selectedSeats
-        ) {
-            this.bookingId = bookingId;
-            this.eventId = eventId;
-            this.eventTitle = eventTitle;
-            this.category = category;
-            this.eventDate = eventDate;
-            this.location = location;
-            this.imageUrl = imageUrl;
-            this.quantity = quantity;
-            this.ticketPrice = ticketPrice;
-            this.totalPrice = totalPrice;
-            this.remainingTickets = remainingTickets;
-            this.bookedAt = bookedAt;
-            this.firstName = firstName;
-            this.lastName = lastName;
-            this.email = email;
-            this.status = status;
-            this.selectedSeats = selectedSeats;
+    private AuthenticatedPrincipal requireUser(Authentication authentication) {
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof AuthenticatedPrincipal principal)
+                || !"USER".equals(principal.getType())) {
+            throw new SecurityException("A customer account is required");
         }
-
-        public Long getBookingId() { return bookingId; }
-        public Long getEventId() { return eventId; }
-        public String getEventTitle() { return eventTitle; }
-        public String getCategory() { return category; }
-        public Object getEventDate() { return eventDate; }
-        public String getLocation() { return location; }
-        public String getImageUrl() { return imageUrl; }
-        public Integer getQuantity() { return quantity; }
-        public Double getTicketPrice() { return ticketPrice; }
-        public Double getTotalPrice() { return totalPrice; }
-        public Integer getRemainingTickets() { return remainingTickets; }
-        public Object getBookedAt() { return bookedAt; }
-        public String getFirstName() { return firstName; }
-        public String getLastName() { return lastName; }
-        public String getEmail() { return email; }
-        public String getStatus() { return status; }
-        public List<String> getSelectedSeats() { return selectedSeats; }
+        return principal;
     }
+
+    public record EventSummary(
+            Long id,
+            String title,
+            String category,
+            LocalDate date,
+            String location,
+            String imageUrl
+    ) {}
+
+    public record BookingResponse(
+            Long id,
+            String reference,
+            EventSummary event,
+            Long eventId,
+            String eventTitle,
+            String category,
+            LocalDate eventDate,
+            String location,
+            String imageUrl,
+            Integer quantity,
+            Double ticketPrice,
+            Double totalPrice,
+            Integer remainingTickets,
+            LocalDateTime bookedAt,
+            String firstName,
+            String lastName,
+            String email,
+            String status,
+            String paymentStatus,
+            String refundStatus,
+            Double refundAmount,
+            String notificationMessage,
+            List<String> selectedSeats
+    ) {}
 }

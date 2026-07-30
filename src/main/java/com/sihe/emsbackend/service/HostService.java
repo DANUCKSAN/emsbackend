@@ -1,28 +1,35 @@
 package com.sihe.emsbackend.service;
 
 import com.sihe.emsbackend.model.Host;
+import com.sihe.emsbackend.dto.HostUpdateRequest;
 import com.sihe.emsbackend.repository.HostRepository;
 import com.sihe.emsbackend.exception.InvalidCredentialsException;
 import com.sihe.emsbackend.exception.UserNotFoundException;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.Period;
 import java.util.Optional;
+import java.util.Locale;
 
 @Service
 public class HostService {
 
     private final HostRepository hostRepository;
-    private final BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
+    private final PasswordEncoder passwordEncoder;
 
-    public HostService(HostRepository hostRepository) {
+    public HostService(HostRepository hostRepository, PasswordEncoder passwordEncoder) {
         this.hostRepository = hostRepository;
+        this.passwordEncoder = passwordEncoder;
     }
 
     // Register a new host
     public Host registerHost(Host host) throws Exception {
+        // Ignore any persistence identity supplied to the public endpoint.
+        host.setId(null);
+        host.setEmail(normalizeEmail(host.getEmail()));
         if (emailExists(host.getEmail())) {
             throw new Exception("Email already in use");
         }
@@ -46,7 +53,7 @@ public class HostService {
     }
 
     public Optional<Host> login(String email, String rawPassword) {
-        Optional<Host> hostOpt = hostRepository.findByEmail(email);
+        Optional<Host> hostOpt = hostRepository.findByEmail(normalizeEmail(email));
         if (hostOpt.isPresent()) {
             Host host = hostOpt.get();
             if (passwordEncoder.matches(rawPassword, host.getPassword())) {
@@ -56,8 +63,9 @@ public class HostService {
         return Optional.empty();
     }
 
+    @Transactional
     public Host loginOrThrow(String email, String rawPassword) {
-        Host host = hostRepository.findByEmail(email)
+        Host host = hostRepository.findByEmailForUpdate(normalizeEmail(email))
                 .orElseThrow(() -> new InvalidCredentialsException("Invalid email or password"));
 
         if (!passwordEncoder.matches(rawPassword, host.getPassword())) {
@@ -76,7 +84,7 @@ public class HostService {
 
 
 
-    public Host updateHost(Long id, Host updatedHost) throws Exception {
+    public Host updateHost(Long id, HostUpdateRequest updatedHost) throws Exception {
         Optional<Host> existingHostOpt = hostRepository.findById(id);
         if (!existingHostOpt.isPresent()) {
             throw new Exception("Host not found");
@@ -84,27 +92,36 @@ public class HostService {
 
         Host existingHost = existingHostOpt.get();
 
-        // Update fields (except password handled separately)
-        existingHost.setFirstName(updatedHost.getFirstName());
-        existingHost.setLastName(updatedHost.getLastName());
-        existingHost.setEmail(updatedHost.getEmail());
-        existingHost.setMobileNumber(updatedHost.getMobileNumber());
-        existingHost.setDateOfBirth(updatedHost.getDateOfBirth());
-        existingHost.setEventCategory(updatedHost.getEventCategory());
-
-        // Update password only if provided (not null or empty)
-        if (updatedHost.getPassword() != null && !updatedHost.getPassword().isEmpty()) {
-            BCryptPasswordEncoder passwordEncoder = new BCryptPasswordEncoder();
-            String hashedPassword = passwordEncoder.encode(updatedHost.getPassword());
-            existingHost.setPassword(hashedPassword);
+        // Email and password changes require a dedicated re-verification flow.
+        if (Period.between(updatedHost.dateOfBirth(), LocalDate.now()).getYears() < 18) {
+            throw new IllegalArgumentException("Host must be at least 18 years old");
         }
+        existingHost.setFirstName(updatedHost.firstName().trim());
+        existingHost.setLastName(updatedHost.lastName().trim());
+        existingHost.setMobileNumber(updatedHost.mobileNumber().trim());
+        existingHost.setDateOfBirth(updatedHost.dateOfBirth());
+        existingHost.setEventCategory(updatedHost.eventCategory().trim());
 
         return hostRepository.save(existingHost);
     }
 
     
 public Optional<Host> getHostByEmail(String email) {
-    return hostRepository.findByEmail(email);
+    return hostRepository.findByEmail(normalizeEmail(email));
+}
+
+@Transactional(noRollbackFor = {InvalidCredentialsException.class, UserNotFoundException.class})
+public Host getApprovedHostByEmailForUpdate(String email) {
+    Host host = hostRepository.findByEmailForUpdate(normalizeEmail(email))
+            .orElseThrow(() -> new InvalidCredentialsException("Invalid verification challenge"));
+    if (!"APPROVED".equalsIgnoreCase(host.getApprovalStatus())) {
+        throw new InvalidCredentialsException("This host account is not available");
+    }
+    return host;
+}
+
+private String normalizeEmail(String email) {
+    return email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
 }
 
 

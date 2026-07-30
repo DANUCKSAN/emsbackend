@@ -9,4 +9,5 @@ public interface ReviewRepository extends JpaRepository<Review, Long> {
     List<Review> findByEventIdOrderByCreatedAtDesc(Long eventId);
     List<Review> findByEventHostIdOrderByCreatedAtDesc(Long hostId);
     List<Review> findAllByOrderByCreatedAtDesc();
+    boolean existsByEventIdAndUserId(Long eventId, Long userId);
 }

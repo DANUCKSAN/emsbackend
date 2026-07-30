@@ -3,8 +3,16 @@ package com.sihe.emsbackend.model;
 import jakarta.persistence.*;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 
 @Entity
+@Table(
+        name = "review",
+        uniqueConstraints = @UniqueConstraint(
+                name = "uk_review_event_user",
+                columnNames = {"event_id", "user_id"}
+        )
+)
 public class Review {
 
     @Id
@@ -12,11 +20,11 @@ public class Review {
     private Long id;
 
     @ManyToOne
-    @JoinColumn(name = "event_id")
+    @JoinColumn(name = "event_id", nullable = false)
     private Event event;
 
     @ManyToOne
-    @JoinColumn(name = "user_id")
+    @JoinColumn(name = "user_id", nullable = false)
     private User user;
 
     private Integer rating;
@@ -32,7 +40,7 @@ public class Review {
 
     @PrePersist
     public void onCreate() {
-        createdAt = LocalDateTime.now();
+        createdAt = LocalDateTime.now(ZoneOffset.UTC);
     }
 
     public Long getId() { return id; }

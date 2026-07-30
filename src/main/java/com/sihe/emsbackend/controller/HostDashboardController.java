@@ -6,41 +6,49 @@ import com.sihe.emsbackend.model.Host;
 import com.sihe.emsbackend.repository.BookingRepository;
 import com.sihe.emsbackend.repository.EventRepository;
 import com.sihe.emsbackend.repository.HostRepository;
-import com.sihe.emsbackend.service.NotificationService;
+import com.sihe.emsbackend.security.AuthenticatedPrincipal;
+import com.sihe.emsbackend.service.EventCancellationService;
+import com.sihe.emsbackend.service.StripePaymentService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
-import java.time.LocalDateTime;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 
 @RestController
 @RequestMapping("/api/host-dashboard")
-@CrossOrigin(origins = "http://localhost:3000")
 public class HostDashboardController {
 
     private final HostRepository hostRepository;
     private final EventRepository eventRepository;
     private final BookingRepository bookingRepository;
-    private final NotificationService notificationService;
+    private final StripePaymentService stripePaymentService;
+    private final EventCancellationService eventCancellationService;
 
     public HostDashboardController(
             HostRepository hostRepository,
             EventRepository eventRepository,
             BookingRepository bookingRepository,
-            NotificationService notificationService
+            StripePaymentService stripePaymentService,
+            EventCancellationService eventCancellationService
     ) {
         this.hostRepository = hostRepository;
         this.eventRepository = eventRepository;
         this.bookingRepository = bookingRepository;
-        this.notificationService = notificationService;
+        this.stripePaymentService = stripePaymentService;
+        this.eventCancellationService = eventCancellationService;
     }
 
     @GetMapping("/{hostId}")
-    public ResponseEntity<?> getDashboard(@PathVariable Long hostId) {
+    public ResponseEntity<?> getDashboard(Authentication authentication, @PathVariable Long hostId) {
+        requireMatchingHost(authentication, hostId);
         Optional<Host> optHost = hostRepository.findById(hostId);
         if (optHost.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Host not found");
@@ -58,34 +66,63 @@ public class HostDashboardController {
         long pendingRefunds = bookings.stream().filter(booking -> "PENDING".equalsIgnoreCase(booking.getRefundStatus())).count();
         long refundedBookings = bookings.stream().filter(booking -> "REFUNDED".equalsIgnoreCase(booking.getRefundStatus())).count();
 
-        double revenue = bookings.stream()
+        long revenueMinor = bookings.stream()
                 .filter(booking -> "CONFIRMED".equalsIgnoreCase(booking.getStatus()))
-                .mapToDouble(booking -> booking.getTotalPrice() == null ? 0.0 : booking.getTotalPrice())
+                .mapToLong(booking -> booking.getPaymentAmountMinor() == null ? 0 : booking.getPaymentAmountMinor())
                 .sum();
 
-        double refunds = bookings.stream()
-                .mapToDouble(booking -> booking.getRefundAmount() == null ? 0.0 : booking.getRefundAmount())
+        long refundsMinor = bookings.stream()
+                .mapToLong(booking -> toMinorUnits(booking.getRefundAmount()))
                 .sum();
 
         int totalCapacity = events.stream().mapToInt(event -> event.getTicketQuantity() == null ? 0 : event.getTicketQuantity()).sum();
 
         HostDashboardResponse response = new HostDashboardResponse(
-                new DashboardStats(activeEvents, cancelledEvents, totalBookings, pendingRefunds, refundedBookings, revenue, refunds, totalCapacity),
+                new DashboardStats(
+                        activeEvents,
+                        cancelledEvents,
+                        totalBookings,
+                        pendingRefunds,
+                        refundedBookings,
+                        toMajorUnits(revenueMinor),
+                        toMajorUnits(refundsMinor),
+                        totalCapacity
+                ),
                 events,
-                bookings
+                bookings.stream().map(this::toHostBookingResponse).toList()
         );
 
         return ResponseEntity.ok(response);
     }
 
     @PutMapping("/events/{eventId}")
-    public ResponseEntity<?> updateEvent(@PathVariable Long eventId, @RequestBody Event updatedEvent) {
-        Optional<Event> optEvent = eventRepository.findById(eventId);
+    @Transactional
+    public ResponseEntity<?> updateEvent(Authentication authentication, @PathVariable Long eventId, @RequestBody Event updatedEvent) {
+        AuthenticatedPrincipal principal = requireHost(authentication);
+        Optional<Event> optEvent = eventRepository.findByIdForUpdate(eventId);
         if (optEvent.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Event not found");
         }
 
         Event event = optEvent.get();
+        if (event.getHost() == null || !event.getHost().getId().equals(principal.getId())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("You cannot update this event");
+        }
+        String validationError = validateEventUpdate(updatedEvent);
+        if (validationError != null) {
+            return ResponseEntity.badRequest().body(validationError);
+        }
+        if (updatedEvent.getStatus() != null
+                && !updatedEvent.getStatus().isBlank()
+                && !updatedEvent.getStatus().equalsIgnoreCase(event.getStatus())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Event status must be changed through a dedicated lifecycle action");
+        }
+        boolean hasReservations = !bookingRepository.findByEventId(eventId).isEmpty();
+        if (hasReservations && hasMaterialSalesChange(event, updatedEvent)) {
+            return ResponseEntity.status(HttpStatus.CONFLICT)
+                    .body("Core event and pricing details cannot be changed after a booking or payment hold exists");
+        }
         event.setTitle(updatedEvent.getTitle());
         event.setCategory(updatedEvent.getCategory());
         event.setDate(updatedEvent.getDate());
@@ -94,79 +131,54 @@ public class HostDashboardController {
         event.setImageUrl(updatedEvent.getImageUrl());
         event.setTicketPrice(updatedEvent.getTicketPrice());
         event.setTicketQuantity(updatedEvent.getTicketQuantity());
-        event.setApprovalStatus("PENDING");
-        if (updatedEvent.getStatus() != null && !updatedEvent.getStatus().isBlank()) {
-            event.setStatus(updatedEvent.getStatus());
+        if (!hasReservations) {
+            event.setApprovalStatus("PENDING");
         }
 
         return ResponseEntity.ok(eventRepository.save(event));
     }
 
     @PatchMapping("/events/{eventId}/cancel")
-    @Transactional
-    public ResponseEntity<?> cancelEventByHost(@PathVariable Long eventId, @RequestBody CancelEventRequest request) {
-        Optional<Event> optEvent = eventRepository.findById(eventId);
-        if (optEvent.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Event not found");
+    public ResponseEntity<?> cancelEventByHost(Authentication authentication, @PathVariable Long eventId, @RequestBody CancelEventRequest request) {
+        try {
+            AuthenticatedPrincipal principal = requireHost(authentication);
+            EventCancellationService.CancellationReport report = eventCancellationService.cancelEvent(
+                    eventId,
+                    principal.getId(),
+                    request == null ? null : request.getReason()
+            );
+            return report.complete()
+                    ? ResponseEntity.ok(report)
+                    : ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(report);
+        } catch (SecurityException exception) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(exception.getMessage());
+        } catch (IllegalArgumentException exception) {
+            HttpStatus status = "Event not found".equals(exception.getMessage())
+                    ? HttpStatus.NOT_FOUND
+                    : HttpStatus.BAD_REQUEST;
+            return ResponseEntity.status(status).body(exception.getMessage());
         }
-
-        Event event = optEvent.get();
-        event.setStatus("CANCELLED");
-        eventRepository.save(event);
-
-        List<Booking> bookings = bookingRepository.findByEventId(eventId);
-        for (Booking booking : bookings) {
-            if ("CONFIRMED".equalsIgnoreCase(booking.getStatus())) {
-                booking.setStatus("CANCELLED");
-                booking.setRefundStatus("PENDING");
-                booking.setRefundAmount(booking.getTotalPrice());
-                booking.setCancellationReason(request.getReason());
-                booking.setCancelledAt(LocalDateTime.now());
-                bookingRepository.save(booking);
-
-                String fullName = ((booking.getUser().getFirstName() == null ? "" : booking.getUser().getFirstName()) + " "
-                        + (booking.getUser().getLastName() == null ? "" : booking.getUser().getLastName())).trim();
-                booking.setNotificationMessage(notificationService.buildCancellationRefundMessage(
-                        fullName.isBlank() ? "Customer" : fullName,
-                        event.getTitle(),
-                        booking.getRefundAmount(),
-                        booking.getRefundStatus()
-                ));
-                bookingRepository.save(booking);
-            }
-        }
-
-        return ResponseEntity.ok("Event cancelled and customers notified");
     }
 
     @PatchMapping("/bookings/{bookingId}/refund")
-    public ResponseEntity<?> updateRefundStatus(@PathVariable Long bookingId, @RequestBody RefundRequest request) {
-        Optional<Booking> optBooking = bookingRepository.findById(bookingId);
-        if (optBooking.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("Booking not found");
+    public ResponseEntity<?> updateRefundStatus(Authentication authentication, @PathVariable Long bookingId, @RequestBody RefundRequest request) {
+        try {
+            AuthenticatedPrincipal principal = requireHost(authentication);
+            Booking booking = stripePaymentService.refundForHost(
+                    bookingId,
+                    principal.getId(),
+                    request == null ? null : request.getReason()
+            );
+            return ResponseEntity.ok(toHostBookingResponse(booking));
+        } catch (SecurityException exception) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(exception.getMessage());
+        } catch (IllegalArgumentException exception) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(exception.getMessage());
+        } catch (IllegalStateException exception) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(exception.getMessage());
+        } catch (StripePaymentService.PaymentProviderException exception) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(exception.getMessage());
         }
-
-        Booking booking = optBooking.get();
-        booking.setRefundStatus(request.getRefundStatus());
-        booking.setRefundAmount(request.getRefundAmount() == null ? booking.getTotalPrice() : request.getRefundAmount());
-
-        if ("REFUNDED".equalsIgnoreCase(request.getRefundStatus())) {
-            booking.setStatus("REFUNDED");
-            booking.setRefundedAt(LocalDateTime.now());
-        }
-
-        String fullName = ((booking.getUser().getFirstName() == null ? "" : booking.getUser().getFirstName()) + " "
-                + (booking.getUser().getLastName() == null ? "" : booking.getUser().getLastName())).trim();
-        booking.setNotificationMessage(notificationService.buildCancellationRefundMessage(
-                fullName.isBlank() ? "Customer" : fullName,
-                booking.getEvent().getTitle(),
-                booking.getRefundAmount(),
-                booking.getRefundStatus()
-        ));
-
-        bookingRepository.save(booking);
-
-        return ResponseEntity.ok(booking);
     }
 
     public static class DashboardStats {
@@ -203,9 +215,9 @@ public class HostDashboardController {
     public static class HostDashboardResponse {
         private DashboardStats stats;
         private List<Event> events;
-        private List<Booking> bookings;
+        private List<HostBookingResponse> bookings;
 
-        public HostDashboardResponse(DashboardStats stats, List<Event> events, List<Booking> bookings) {
+        public HostDashboardResponse(DashboardStats stats, List<Event> events, List<HostBookingResponse> bookings) {
             this.stats = stats;
             this.events = events;
             this.bookings = bookings;
@@ -213,7 +225,7 @@ public class HostDashboardController {
 
         public DashboardStats getStats() { return stats; }
         public List<Event> getEvents() { return events; }
-        public List<Booking> getBookings() { return bookings; }
+        public List<HostBookingResponse> getBookings() { return bookings; }
     }
 
     public static class CancelEventRequest {
@@ -224,12 +236,135 @@ public class HostDashboardController {
     }
 
     public static class RefundRequest {
-        private String refundStatus;
-        private Double refundAmount;
+        private String reason;
 
-        public String getRefundStatus() { return refundStatus; }
-        public void setRefundStatus(String refundStatus) { this.refundStatus = refundStatus; }
-        public Double getRefundAmount() { return refundAmount; }
-        public void setRefundAmount(Double refundAmount) { this.refundAmount = refundAmount; }
+        public String getReason() { return reason; }
+        public void setReason(String reason) { this.reason = reason; }
+    }
+
+    private AuthenticatedPrincipal requireHost(Authentication authentication) {
+        if (authentication == null
+                || !(authentication.getPrincipal() instanceof AuthenticatedPrincipal principal)
+                || !"HOST".equals(principal.getType())) {
+            throw new SecurityException("A host account is required");
+        }
+        return principal;
+    }
+
+    private void requireMatchingHost(Authentication authentication, Long hostId) {
+        AuthenticatedPrincipal principal = requireHost(authentication);
+        if (!principal.getId().equals(hostId)) {
+            throw new SecurityException("You cannot access another host's dashboard");
+        }
+    }
+
+    private boolean hasMaterialSalesChange(Event current, Event updated) {
+        return !Objects.equals(current.getTitle(), updated.getTitle())
+                || !Objects.equals(current.getCategory(), updated.getCategory())
+                || !Objects.equals(current.getDate(), updated.getDate())
+                || !Objects.equals(current.getLocation(), updated.getLocation())
+                || !Objects.equals(current.getTicketPrice(), updated.getTicketPrice())
+                || !Objects.equals(current.getTicketQuantity(), updated.getTicketQuantity());
+    }
+
+    private String validateEventUpdate(Event event) {
+        if (event == null) {
+            return "Event details are required";
+        }
+        if (event.getTitle() == null || event.getTitle().isBlank() || event.getTitle().length() > 160) {
+            return "Event title is required and must be under 160 characters";
+        }
+        if (event.getCategory() == null || event.getCategory().isBlank()) {
+            return "Event category is required";
+        }
+        if (event.getCategory().length() > 100) {
+            return "Event category must be 100 characters or fewer";
+        }
+        if (event.getDate() == null || !event.getDate().isAfter(java.time.LocalDate.now())) {
+            return "Event date must be in the future";
+        }
+        if (event.getLocation() == null || event.getLocation().isBlank()) {
+            return "Event location is required";
+        }
+        if (event.getLocation().length() > 500) {
+            return "Event location must be 500 characters or fewer";
+        }
+        if (event.getDescription() != null && event.getDescription().length() > 5000) {
+            return "Event description must be 5000 characters or fewer";
+        }
+        if (event.getImageUrl() != null && event.getImageUrl().length() > 2048) {
+            return "Event image URL is too long";
+        }
+        if (event.getTicketQuantity() == null
+                || event.getTicketQuantity() < 1
+                || event.getTicketQuantity() > 10_000) {
+            return "Ticket quantity must be between 1 and 10,000";
+        }
+        if (event.getTicketPrice() == null
+                || !Double.isFinite(event.getTicketPrice())
+                || event.getTicketPrice() < 0
+                || event.getTicketPrice() > 999_999.99) {
+            return "Ticket price must be a finite AUD amount between 0 and 999,999.99";
+        }
+        return null;
+    }
+
+    private HostBookingResponse toHostBookingResponse(Booking booking) {
+        Event event = booking.getEvent();
+        return new HostBookingResponse(
+                booking.getId(),
+                booking.getReference(),
+                new HostBookingEvent(event.getId(), event.getTitle()),
+                new HostBookingCustomer(
+                        booking.getUser().getFirstName(),
+                        booking.getUser().getLastName(),
+                        booking.getUser().getEmail()
+                ),
+                booking.getQuantity(),
+                booking.getSeatNumberList(),
+                booking.getPaymentAmountMinor() == null
+                        ? booking.getTotalPrice()
+                        : toMajorUnits(booking.getPaymentAmountMinor()),
+                booking.getCreatedAt(),
+                booking.getStatus(),
+                booking.getPaymentStatus(),
+                booking.getRefundStatus(),
+                booking.getRefundAmount(),
+                booking.getNotificationMessage()
+        );
+    }
+
+    public record HostBookingEvent(Long id, String title) {}
+
+    public record HostBookingCustomer(String firstName, String lastName, String email) {}
+
+    public record HostBookingResponse(
+            Long id,
+            String reference,
+            HostBookingEvent event,
+            HostBookingCustomer user,
+            Integer quantity,
+            List<String> selectedSeats,
+            Double totalPrice,
+            java.time.LocalDateTime createdAt,
+            String status,
+            String paymentStatus,
+            String refundStatus,
+            Double refundAmount,
+            String notificationMessage
+    ) {}
+
+    private static long toMinorUnits(Double amount) {
+        if (amount == null) {
+            return 0;
+        }
+        return BigDecimal.valueOf(amount)
+                .movePointRight(2)
+                .setScale(0, RoundingMode.HALF_UP)
+                .longValueExact();
+    }
+
+    private static double toMajorUnits(long amountMinor) {
+        return BigDecimal.valueOf(amountMinor, 2).doubleValue();
     }
 }

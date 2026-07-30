@@ -1,0 +1,142 @@
+name: Backend CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Java
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Verify
+        run: ./mvnw -B -ntp clean verify
+      - name: Upload test reports
+        if: ${{ always() && hashFiles('target/surefire-reports/**') != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: backend-test-reports-${{ github.run_id }}
+          path: target/surefire-reports/
+          retention-days: 7
+      - name: Upload tested application
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: backend-jar-${{ github.sha }}
+          path: target/eventhub-api.jar
+          if-no-files-found: error
+          retention-days: 3
+
+  mysql-schema-smoke:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4@sha256:b3b90af2a6552ae30c266fdb7d5dd55f3afb72404bb78d37fe8a23eb857fd3fb
+        env:
+          MYSQL_DATABASE: eventhub_ci
+          MYSQL_USER: eventhub_ci
+          MYSQL_PASSWORD: eventhub-ci-password
+          MYSQL_ROOT_PASSWORD: eventhub-ci-root-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ueventhub_ci -peventhub-ci-password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - name: Set up Java
+        uses: actions/setup-java@03ad4de0992f5dab5e18fcb136590ce7c4a0ac95 # v5.6.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Download tested application
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: backend-jar-${{ github.sha }}
+          path: backend-artifact
+      - name: Run Flyway, validate schema, and probe readiness
+        env:
+          PORT: '18080'
+          SPRING_PROFILES_ACTIVE: prod
+          DEPLOYMENT_ENVIRONMENT: staging
+          DATABASE_URL: jdbc:mysql://127.0.0.1:3306/eventhub_ci?sslMode=PREFERRED&allowPublicKeyRetrieval=true&serverTimezone=UTC
+          DATABASE_USERNAME: eventhub_ci
+          DATABASE_PASSWORD: eventhub-ci-password
+          FRONTEND_URL: https://eventhub.example
+          CORS_ALLOWED_ORIGINS: https://eventhub.example
+          MAIL_ENABLED: 'true'
+          MAIL_FROM: no-reply@eventhub.example
+          MAIL_HOST: smtp.eventhub.example
+          MAIL_USERNAME: ci-user
+          MAIL_PASSWORD: ci-password
+          MAIL_SMTP_AUTH: 'true'
+          MAIL_STARTTLS_ENABLED: 'true'
+          MAIL_STARTTLS_REQUIRED: 'true'
+          STRIPE_SECRET_KEY: sk_test_ci_not_a_real_key
+          STRIPE_WEBHOOK_SECRET: whsec_ci_not_a_real_secret
+          STRIPE_CURRENCY: aud
+          STRIPE_CHECKOUT_EXPIRATION_MINUTES: '35'
+          AUTH_RATE_LIMIT_ENABLED: 'true'
+        run: |
+          java -jar backend-artifact/eventhub-api.jar > application.log 2>&1 &
+          application_pid=$!
+          trap 'kill "$application_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:18080/actuator/health/readiness > /dev/null; then
+              exit 0
+            fi
+            if ! kill -0 "$application_pid" 2>/dev/null; then
+              sed -n '1,240p' application.log
+              exit 1
+            fi
+            sleep 2
+          done
+          sed -n '1,240p' application.log
+          exit 1
+      - name: Upload application log
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: backend-smoke-log-${{ github.run_id }}
+          path: application.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  container-build:
+    needs: mysql-schema-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build container
+        run: docker build --tag eventhub-api:ci .
+      - name: Assert non-root runtime user
+        run: |
+          runtime_user="$(docker image inspect eventhub-api:ci --format '{{.Config.User}}')"
+          test -n "$runtime_user"
+          test "$runtime_user" != "root"
+          test "$runtime_user" != "0"

@@ -1,0 +1,14 @@
+.git
+.gitignore
+.gitattributes
+.idea
+.vscode
+target
+*.iml
+*.log
+**/.DS_Store
+.env
+.env.*
+README.md
+HELP.md
+sql

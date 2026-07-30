@@ -3,6 +3,7 @@ package com.sihe.emsbackend.model;
 import jakarta.persistence.*;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 
 @Entity
 public class Event {
@@ -11,13 +12,18 @@ public class Event {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(name = "image_url")
+    @Column(name = "image_url", length = 2048)
     private String imageUrl;
 
+    @Column(nullable = false, length = 160)
     private String title;
+    @Column(nullable = false, length = 100)
     private String category;
+    @Column(nullable = false)
     private LocalDate date;
+    @Column(nullable = false, length = 500)
     private String location;
+    @Column(length = 5000)
     private String description;
 
     private Integer ticketQuantity;   // NEW FIELD
@@ -27,13 +33,12 @@ public class Event {
     private LocalDateTime createdAt;
     private LocalDateTime updatedAt;
 
+    @Version
+    private Long version;
+
     @ManyToOne
     @JoinColumn(name = "host_id")
     private Host host;
-
-    private String  userEmail;
-
-
 
     // Getters and setters
     public Long getId() { return id; }
@@ -78,10 +83,13 @@ public class Event {
     public LocalDateTime getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(LocalDateTime updatedAt) { this.updatedAt = updatedAt; }
 
+    public Long getVersion() { return version; }
+    public void setVersion(Long version) { this.version = version; }
+
     @PrePersist
     public void onCreate() {
-        createdAt = LocalDateTime.now();
-        updatedAt = LocalDateTime.now();
+        createdAt = LocalDateTime.now(ZoneOffset.UTC);
+        updatedAt = LocalDateTime.now(ZoneOffset.UTC);
         if (status == null || status.isBlank()) {
             status = "ACTIVE";
         }
@@ -92,7 +100,7 @@ public class Event {
 
     @PreUpdate
     public void onUpdate() {
-        updatedAt = LocalDateTime.now();
+        updatedAt = LocalDateTime.now(ZoneOffset.UTC);
         if (status == null || status.isBlank()) {
             status = "ACTIVE";
         }

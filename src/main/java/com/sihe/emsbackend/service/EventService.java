@@ -7,6 +7,7 @@ import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Optional;
+import java.time.LocalDate;
 
 @Service
 public class EventService {
@@ -25,7 +26,11 @@ public class EventService {
 
     // Get all events
     public List<Event> getAllEvents() {
-        return eventRepository.findByApprovalStatusAndStatus("APPROVED", "ACTIVE");
+        return eventRepository.findByApprovalStatusAndStatusAndDateGreaterThanEqualOrderByDateAsc(
+                "APPROVED",
+                "ACTIVE",
+                LocalDate.now()
+        );
     }
 
     // Get events by host
@@ -45,7 +50,4 @@ public class EventService {
     return eventRepository.findByHostId(hostId);
 }
 
-public List<Event> getEventsByUserEmail(String email) {
-    return eventRepository.findByUserEmail(email);
-}
 }

@@ -22,15 +22,18 @@ public class SeatLayoutService {
     }
 
     public SeatLayoutResponse buildSeatLayout(Event event) {
-        List<Booking> confirmedBookings = bookingRepository.findByEventIdAndStatusIgnoreCase(event.getId(), "CONFIRMED");
-        int bookedCount = confirmedBookings.stream()
+        List<Booking> reservedBookings = bookingRepository.findByEventIdAndStatusIn(
+                event.getId(),
+                List.of("PENDING_PAYMENT", "CONFIRMED", "PAID_REQUIRES_REVIEW")
+        );
+        int bookedCount = reservedBookings.stream()
                 .mapToInt(booking -> booking.getQuantity() == null ? 0 : booking.getQuantity())
                 .sum();
 
         int remainingSeats = event.getTicketQuantity() == null ? 0 : event.getTicketQuantity();
         int totalSeats = remainingSeats + bookedCount;
         List<String> allSeatLabels = generateSeatLabels(totalSeats);
-        Set<String> bookedSeats = resolveBookedSeats(confirmedBookings, allSeatLabels);
+        Set<String> bookedSeats = resolveBookedSeats(reservedBookings, allSeatLabels);
 
         List<SeatItem> seats = new ArrayList<>();
         for (int index = 0; index < allSeatLabels.size(); index++) {
@@ -135,9 +138,20 @@ public class SeatLayoutService {
         for (int index = 0; index < totalSeats; index++) {
             int rowIndex = index / SEATS_PER_ROW;
             int seatNumber = (index % SEATS_PER_ROW) + 1;
-            labels.add(String.valueOf((char) ('A' + rowIndex)) + seatNumber);
+            labels.add(toRowLabel(rowIndex) + seatNumber);
         }
         return labels;
+    }
+
+    private String toRowLabel(int zeroBasedRow) {
+        StringBuilder label = new StringBuilder();
+        int value = zeroBasedRow + 1;
+        while (value > 0) {
+            value--;
+            label.insert(0, (char) ('A' + (value % 26)));
+            value /= 26;
+        }
+        return label.toString();
     }
 
     public static class SeatLayoutResponse {
