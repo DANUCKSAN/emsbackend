@@ -119,6 +119,7 @@ implemented before multi-replica production CD is enabled.
 | `MAIL_SMTP_AUTH` | Non-secret | `false` for loopback-only Mailpit | `true` in the hardened startup smoke | `true` | `true` |
 | `MAIL_STARTTLS_ENABLED` | Non-secret | `false` for loopback-only Mailpit | `true` | `true` | `true` |
 | `MAIL_STARTTLS_REQUIRED` | Non-secret | `false` for loopback-only Mailpit | `true` | `true` | `true` |
+| `MAIL_RECIPIENT_OVERRIDE` | Sensitive configuration | Optional controlled test inbox | Blank | Optional controlled staging inbox | Must be blank |
 | `MFA_RESEND_COOLDOWN_SECONDS` | Non-secret | `60` | Default | Production-like value | Security-policy value, initially `60` |
 
 Because sign-in requires email MFA, staging must exercise real controlled

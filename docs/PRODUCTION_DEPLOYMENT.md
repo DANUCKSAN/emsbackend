@@ -88,6 +88,7 @@ Start from `emsbackend/.env.example`. Spring reads these values at runtime; the
 | `MAIL_SMTP_AUTH` | Yes | `true`. |
 | `MAIL_STARTTLS_ENABLED` | Yes | `true`. |
 | `MAIL_STARTTLS_REQUIRED` | Yes | `true`; fail instead of silently downgrading SMTP transport security. |
+| `MAIL_RECIPIENT_OVERRIDE` | Yes | Leave blank. Production startup rejects a controlled-recipient override. |
 | `MFA_RESEND_COOLDOWN_SECONDS` | Recommended | Minimum resend delay; default `60`. |
 | `STRIPE_SECRET_KEY` | Yes | `sk_test_...` in staging and `sk_live_...` in production; backend only. The production validator enforces the mode. |
 | `STRIPE_WEBHOOK_SECRET` | Yes | Signing secret for this exact webhook endpoint and environment. |

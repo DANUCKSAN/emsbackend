@@ -91,12 +91,13 @@ cp .env.example .env
 | `MAIL_ENABLED` | Required | `true`; sign-in depends on email MFA. |
 | `MAIL_FROM` | Required | Verified sender address on your domain. |
 | `MAIL_HOST` | Required | SMTP host supplied by the transactional email provider. |
-| `MAIL_PORT` | Required | Provider's TLS/STARTTLS port; the example uses `587`. |
+| `MAIL_PORT` | Required | Provider's TLS/STARTTLS port, commonly `587`; local Mailpit uses `1025`. |
 | `MAIL_USERNAME` | Required | SMTP login supplied by the provider. |
 | `MAIL_PASSWORD` | Required | SMTP password/API key supplied by the provider, stored as a secret. |
 | `MAIL_SMTP_AUTH` | Required remotely | `true`. Local Mailpit uses `false`. |
 | `MAIL_STARTTLS_ENABLED` | Required remotely | `true`. Local Mailpit uses `false` on its loopback-only SMTP port. |
 | `MAIL_STARTTLS_REQUIRED` | Required remotely | `true`; the production validator fails closed if STARTTLS is not required. |
+| `MAIL_RECIPIENT_OVERRIDE` | Local/staging only | Optional controlled inbox used while a test sender cannot deliver to arbitrary recipients. It must be blank in production. |
 | `MFA_RESEND_COOLDOWN_SECONDS` | Optional | Minimum resend delay; default `60`. |
 
 ### Stripe Checkout
@@ -217,6 +218,28 @@ Official references: [Stripe API keys](https://docs.stripe.com/keys),
    `MAIL_ENABLED=true`.
 6. Verify delivery, expiry, retry, bounce, and complaint handling with staging
    attendee, host, and administrator logins before launch.
+
+When using Resend before you own a domain, `onboarding@resend.dev` can deliver
+only to the email address associated with the Resend account. Set
+`MAIL_RECIPIENT_OVERRIDE` to that address for local or staging tests so every
+test account's code reaches the controlled inbox. The challenge response shows
+the masked override inbox. Remove the override after verifying a sending domain;
+production startup rejects a non-empty override.
+
+Use this provider-specific block only in the ignored local `.env`:
+
+```dotenv
+MAIL_ENABLED=true
+MAIL_FROM=onboarding@resend.dev
+MAIL_HOST=smtp.resend.com
+MAIL_PORT=587
+MAIL_USERNAME=resend
+MAIL_PASSWORD=replace-with-a-new-resend-api-key
+MAIL_SMTP_AUTH=true
+MAIL_STARTTLS_ENABLED=true
+MAIL_STARTTLS_REQUIRED=true
+MAIL_RECIPIENT_OVERRIDE=replace-with-your-resend-account-email
+```
 
 Some free application hosts block outbound SMTP ports. Confirm egress support or
 use the provider's HTTPS email API before selecting a host; the current backend

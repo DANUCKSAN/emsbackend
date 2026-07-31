@@ -15,6 +15,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -95,11 +96,93 @@ class MfaSecurityTests {
     }
 
     @Test
-    void resendCooldownUsesPersistedChallengeCreationTime() {
-        MfaDeliveryService successfulDelivery = new MfaDeliveryService(null, true, "sender@example.com", 10) {
+    void failedDeliveryDoesNotLeaveAUsableChallenge() {
+        User user = new User();
+        user.setId(90L);
+        user.setEmail("person@example.com");
+
+        assertThatThrownBy(() -> mfaService.createChallengeForUser(user))
+                .isInstanceOf(MfaDeliveryException.class);
+
+        assertThat(mfaChallengeRepository.findByPrincipalTypeAndPrincipalIdAndConsumedFalse("USER", 90L))
+                .isEmpty();
+    }
+
+    @Test
+    void failedResendPreservesThePreviousActiveChallenge() {
+        MfaChallenge existing = new MfaChallenge();
+        existing.setId(UUID.randomUUID().toString());
+        existing.setPrincipalType("USER");
+        existing.setPrincipalId(92L);
+        existing.setEmail("person@example.com");
+        existing.setCodeHash(passwordEncoder.encode("123456"));
+        existing.setExpiresAt(LocalDateTime.now(ZoneOffset.UTC).plusMinutes(5));
+        existing.setCreatedAt(LocalDateTime.now(ZoneOffset.UTC).minusMinutes(2));
+        mfaChallengeRepository.save(existing);
+
+        User user = new User();
+        user.setId(92L);
+        user.setEmail("person@example.com");
+
+        assertThatThrownBy(() -> mfaService.createChallengeForUser(user))
+                .isInstanceOf(MfaDeliveryException.class);
+
+        var activeChallenges = mfaChallengeRepository
+                .findByPrincipalTypeAndPrincipalIdAndConsumedFalse("USER", 92L);
+        assertThat(activeChallenges)
+                .extracting(MfaChallenge::getId)
+                .containsExactly(existing.getId());
+    }
+
+    @Test
+    void challengeResponseMasksTheActualOverrideInbox() {
+        String overrideInbox = "owner@resend-account.example";
+        MfaDeliveryService overriddenDelivery = new MfaDeliveryService(
+                null,
+                true,
+                "onboarding@resend.dev",
+                overrideInbox,
+                "local",
+                10
+        ) {
             @Override
-            public void sendLoginCode(String email, String code, String principalType) {
+            public DeliveryReceipt sendLoginCode(String email, String code, String principalType) {
+                return new DeliveryReceipt(overrideInbox);
+            }
+        };
+        MfaService service = new MfaService(
+                mfaChallengeRepository,
+                overriddenDelivery,
+                passwordEncoder,
+                6,
+                10,
+                5,
+                0
+        );
+        User user = new User();
+        user.setId(91L);
+        user.setEmail("customer@example.com");
+
+        MfaChallengeResponse response = service.createChallengeForUser(user);
+
+        assertThat(response.getMaskedEmail()).isEqualTo("o***r@resend-account.example");
+        assertThat(response.getMaskedEmail()).doesNotContain("customer");
+    }
+
+    @Test
+    void resendCooldownUsesPersistedChallengeCreationTime() {
+        MfaDeliveryService successfulDelivery = new MfaDeliveryService(
+                null,
+                true,
+                "sender@example.com",
+                "",
+                "local",
+                10
+        ) {
+            @Override
+            public DeliveryReceipt sendLoginCode(String email, String code, String principalType) {
                 // The delivery boundary is intentionally replaced for this persistence-focused test.
+                return new DeliveryReceipt(email);
             }
         };
         MfaService service = new MfaService(

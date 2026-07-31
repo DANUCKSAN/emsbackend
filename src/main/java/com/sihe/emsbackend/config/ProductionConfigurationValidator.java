@@ -21,6 +21,7 @@ public class ProductionConfigurationValidator {
     private final String corsOrigins;
     private final boolean mailEnabled;
     private final String mailFrom;
+    private final String mailRecipientOverride;
     private final String mailHost;
     private final String mailUsername;
     private final String mailPassword;
@@ -42,6 +43,7 @@ public class ProductionConfigurationValidator {
             @Value("${app.cors.allowed-origins:}") String corsOrigins,
             @Value("${app.mail.enabled:false}") boolean mailEnabled,
             @Value("${app.mail.from:}") String mailFrom,
+            @Value("${app.mail.recipient-override:}") String mailRecipientOverride,
             @Value("${spring.mail.host:}") String mailHost,
             @Value("${spring.mail.username:}") String mailUsername,
             @Value("${spring.mail.password:}") String mailPassword,
@@ -62,6 +64,7 @@ public class ProductionConfigurationValidator {
         this.corsOrigins = corsOrigins;
         this.mailEnabled = mailEnabled;
         this.mailFrom = mailFrom;
+        this.mailRecipientOverride = mailRecipientOverride;
         this.mailHost = mailHost;
         this.mailUsername = mailUsername;
         this.mailPassword = mailPassword;
@@ -108,6 +111,10 @@ public class ProductionConfigurationValidator {
                 "MAIL_FROM must be a verified production sender");
 
         if ("production".equals(normalizedEnvironment)) {
+            require(mailRecipientOverride == null || mailRecipientOverride.isBlank(),
+                    "MAIL_RECIPIENT_OVERRIDE must be empty in production");
+            require(!mailFrom.trim().toLowerCase(Locale.ROOT).endsWith("@resend.dev"),
+                    "production MAIL_FROM must use a verified application domain");
             requireNotPlaceholder(mailUsername, "MAIL_USERNAME");
             requireNotPlaceholder(mailPassword, "MAIL_PASSWORD");
             require(stripeSecretKey.startsWith("sk_live_"),

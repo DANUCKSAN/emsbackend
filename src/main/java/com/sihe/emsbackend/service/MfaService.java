@@ -133,13 +133,14 @@ public class MfaService {
         challenge.setCreatedAt(now);
 
         mfaChallengeRepository.save(challenge);
-        mfaDeliveryService.sendLoginCode(email, code, principalType);
+        MfaDeliveryService.DeliveryReceipt deliveryReceipt =
+                mfaDeliveryService.sendLoginCode(email, code, principalType);
 
         return new MfaChallengeResponse(
                 challenge.getId(),
                 expiresAt,
                 "EMAIL",
-                maskEmail(email),
+                maskEmail(deliveryReceipt.recipientEmail()),
                 "A verification code was sent to your email."
         );
     }

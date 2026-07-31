@@ -80,12 +80,97 @@ class ProductionConfigurationValidatorTests {
                 .hasMessageContaining("MAIL_STARTTLS_REQUIRED");
     }
 
+    @Test
+    void acceptsRecipientOverrideInStaging() {
+        ProductionConfigurationValidator validator = validValidator(
+                "staging",
+                "jdbc:mysql://database.example/eventhub?sslMode=VERIFY_IDENTITY",
+                "eventhub_app",
+                "sk_test_example",
+                true,
+                "owner@resend-account.example"
+        );
+
+        assertThatNoException().isThrownBy(validator::validate);
+    }
+
+    @Test
+    void rejectsRecipientOverrideInProduction() {
+        ProductionConfigurationValidator validator = validValidator(
+                "production",
+                "jdbc:mysql://database.example/eventhub?sslMode=VERIFY_IDENTITY",
+                "eventhub_app",
+                "sk_live_valid_value",
+                true,
+                "owner@resend-account.example"
+        );
+
+        assertThatThrownBy(validator::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("MAIL_RECIPIENT_OVERRIDE must be empty in production");
+    }
+
+    @Test
+    void rejectsResendOnboardingSenderInProduction() {
+        ProductionConfigurationValidator validator = validValidator(
+                "production",
+                "jdbc:mysql://database.example/eventhub?sslMode=VERIFY_IDENTITY",
+                "eventhub_app",
+                "sk_live_valid_value",
+                true,
+                "",
+                "onboarding@resend.dev"
+        );
+
+        assertThatThrownBy(validator::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("verified application domain");
+    }
+
     private ProductionConfigurationValidator validValidator(
             String deploymentEnvironment,
             String databaseUrl,
             String databaseUsername,
             String stripeSecretKey,
             boolean startTlsRequired
+    ) {
+        return validValidator(
+                deploymentEnvironment,
+                databaseUrl,
+                databaseUsername,
+                stripeSecretKey,
+                startTlsRequired,
+                ""
+        );
+    }
+
+    private ProductionConfigurationValidator validValidator(
+            String deploymentEnvironment,
+            String databaseUrl,
+            String databaseUsername,
+            String stripeSecretKey,
+            boolean startTlsRequired,
+            String recipientOverride
+    ) {
+        return validValidator(
+                deploymentEnvironment,
+                databaseUrl,
+                databaseUsername,
+                stripeSecretKey,
+                startTlsRequired,
+                recipientOverride,
+                "no-reply@eventhub.example"
+        );
+    }
+
+    private ProductionConfigurationValidator validValidator(
+            String deploymentEnvironment,
+            String databaseUrl,
+            String databaseUsername,
+            String stripeSecretKey,
+            boolean startTlsRequired,
+            String recipientOverride,
+            String mailFrom
     ) {
         return new ProductionConfigurationValidator(
                 databaseUrl,
@@ -95,7 +180,8 @@ class ProductionConfigurationValidatorTests {
                 "https://eventhub.example",
                 "https://eventhub.example",
                 true,
-                "no-reply@eventhub.example",
+                mailFrom,
+                recipientOverride,
                 "smtp.eventhub.example",
                 "smtp-user",
                 "smtp-password",
