@@ -133,6 +133,25 @@ public class StripePaymentService {
         return CheckoutStatus.from(owned);
     }
 
+    public CheckoutResult resumeCheckout(Long bookingId, Long userId) {
+        Booking booking = bookingReservationService.getOwnedBookingCheckout(bookingId, userId);
+        if ("CONFIRMED".equals(booking.getStatus())
+                && "NO_PAYMENT_REQUIRED".equals(booking.getPaymentStatus())) {
+            return CheckoutResult.freeBooking(booking);
+        }
+        if ("CONFIRMED".equals(booking.getStatus()) && "PAID".equals(booking.getPaymentStatus())) {
+            return CheckoutResult.completedBooking(booking);
+        }
+        if (!"PENDING_PAYMENT".equals(booking.getStatus())) {
+            throw new IllegalStateException("This checkout is no longer active. Please start a new booking.");
+        }
+        if (booking.getStripeCheckoutSessionId() == null
+                || booking.getStripeCheckoutSessionId().isBlank()) {
+            throw new IllegalStateException("This checkout cannot be resumed yet. Retry the original request.");
+        }
+        return reconcileAttachedCheckoutForCreation(booking);
+    }
+
     private CheckoutResult reconcileAttachedCheckoutForCreation(Booking booking) {
         try {
             Session session = stripeGateway.retrieveCheckout(
@@ -442,7 +461,9 @@ public class StripePaymentService {
                 .setCustomerEmail(booking.getUser().getEmail())
                 .setClientReferenceId(booking.getReference())
                 .setSuccessUrl(normalizedFrontendUrl() + "/booking-confirmation?session_id={CHECKOUT_SESSION_ID}")
-                .setCancelUrl(normalizedFrontendUrl() + "/event/" + booking.getEvent().getId() + "?payment=cancelled")
+                .setCancelUrl(normalizedFrontendUrl()
+                        + "/event/" + booking.getEvent().getId()
+                        + "?payment=cancelled&booking_id=" + booking.getId())
                 .setExpiresAt(requestedExpiry.getEpochSecond())
                 .putMetadata("booking_id", String.valueOf(booking.getId()))
                 .putMetadata("booking_reference", booking.getReference())
@@ -565,11 +586,12 @@ public class StripePaymentService {
             boolean requiresPayment,
             String checkoutSessionId,
             String checkoutUrl,
-            String status
+            String status,
+            LocalDateTime checkoutExpiresAt
     ) {
         static CheckoutResult freeBooking(Booking booking) {
             return new CheckoutResult(
-                    booking.getId(), booking.getReference(), false, null, null, booking.getStatus()
+                    booking.getId(), booking.getReference(), false, null, null, booking.getStatus(), null
             );
         }
 
@@ -580,7 +602,8 @@ public class StripePaymentService {
                     true,
                     booking.getStripeCheckoutSessionId(),
                     booking.getStripeCheckoutUrl(),
-                    booking.getStatus()
+                    booking.getStatus(),
+                    booking.getPaymentExpiresAt()
             );
         }
 
@@ -591,7 +614,8 @@ public class StripePaymentService {
                     false,
                     booking.getStripeCheckoutSessionId(),
                     null,
-                    booking.getStatus()
+                    booking.getStatus(),
+                    null
             );
         }
     }

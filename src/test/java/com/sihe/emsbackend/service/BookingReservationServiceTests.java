@@ -3,9 +3,11 @@ package com.sihe.emsbackend.service;
 import com.sihe.emsbackend.model.Booking;
 import com.sihe.emsbackend.model.Event;
 import com.sihe.emsbackend.model.Host;
+import com.sihe.emsbackend.model.StripeRefundRecord;
 import com.sihe.emsbackend.model.User;
 import com.sihe.emsbackend.repository.BookingRepository;
 import com.sihe.emsbackend.repository.EventRepository;
+import com.sihe.emsbackend.repository.StripeRefundRecordRepository;
 import com.sihe.emsbackend.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,7 +20,9 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,6 +37,7 @@ class BookingReservationServiceTests {
     @Mock EventRepository eventRepository;
     @Mock UserRepository userRepository;
     @Mock SeatLayoutService seatLayoutService;
+    @Mock StripeRefundRecordRepository stripeRefundRecordRepository;
 
     private BookingReservationService service;
 
@@ -42,8 +47,23 @@ class BookingReservationServiceTests {
                 bookingRepository,
                 eventRepository,
                 userRepository,
-                seatLayoutService
+                seatLayoutService,
+                stripeRefundRecordRepository
         );
+        Map<String, StripeRefundRecord> refundLedger = new HashMap<>();
+        lenient().when(stripeRefundRecordRepository.findById(anyString()))
+                .thenAnswer(invocation -> Optional.ofNullable(refundLedger.get(invocation.getArgument(0))));
+        lenient().when(stripeRefundRecordRepository.saveAndFlush(any(StripeRefundRecord.class)))
+                .thenAnswer(invocation -> {
+                    StripeRefundRecord refund = invocation.getArgument(0);
+                    refundLedger.put(refund.getRefundId(), refund);
+                    return refund;
+                });
+        lenient().when(stripeRefundRecordRepository.findByBookingId(anyLong()))
+                .thenAnswer(invocation -> refundLedger.values().stream()
+                        .filter(refund -> refund.getBooking() != null
+                                && invocation.<Long>getArgument(0).equals(refund.getBooking().getId()))
+                        .toList());
         ReflectionTestUtils.setField(service, "configuredCurrency", "aud");
         ReflectionTestUtils.setField(service, "checkoutExpirationMinutes", 35);
     }
@@ -181,6 +201,16 @@ class BookingReservationServiceTests {
                 7L, 10L, 2, List.of("A1", "A3"), "request_12345678"
         )).isInstanceOf(BookingReservationService.IdempotencyConflictException.class)
                 .hasMessageContaining("different checkout request");
+    }
+
+    @Test
+    void checkoutResumeLookupEnforcesBookingOwnership() {
+        Booking existing = pendingBooking();
+        when(bookingRepository.findById(88L)).thenReturn(Optional.of(existing));
+
+        assertThatThrownBy(() -> service.getOwnedBookingCheckout(88L, 999L))
+                .isInstanceOf(SecurityException.class)
+                .hasMessageContaining("cannot access");
     }
 
     @Test
@@ -367,6 +397,26 @@ class BookingReservationServiceTests {
         assertThat(result.getStatus()).isEqualTo("REFUNDED");
         assertThat(result.getRefundStatus()).isEqualTo("REFUNDED");
         assertThat(result.getPaymentStatus()).isEqualTo("REFUNDED");
+    }
+
+    @Test
+    void distinctPartialRefundsAreAggregatedWithoutDoubleCountingRedelivery() {
+        Booking booking = pendingBooking();
+        booking.setStatus("CONFIRMED");
+        booking.setPaymentStatus("PAID");
+        booking.setInventoryReleased(true);
+        when(bookingRepository.findByIdForUpdate(88L)).thenReturn(Optional.of(booking));
+        when(bookingRepository.save(any(Booking.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        service.recordRefund(88L, "re_first", "succeeded", 2_000L, false, "Cancelled");
+        service.recordRefund(88L, "re_second", "succeeded", 3_000L, false, "Cancelled");
+        Booking redelivered = service.recordRefund(
+                88L, "re_first", "succeeded", 2_000L, false, "Cancelled"
+        );
+
+        assertThat(redelivered.getStatus()).isEqualTo("REFUNDED");
+        assertThat(redelivered.getRefundStatus()).isEqualTo("REFUNDED");
+        assertThat(redelivered.getRefundAmount()).isEqualTo(50.0);
     }
 
     private Event bookableEvent() {

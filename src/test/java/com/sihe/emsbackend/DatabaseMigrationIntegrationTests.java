@@ -24,7 +24,7 @@ class DatabaseMigrationIntegrationTests {
     @Test
     void migratesAnEmptyDatabaseAndMatchesTheJpaModel() {
         assertThat(flyway.info().current()).isNotNull();
-        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("1");
+        assertThat(flyway.info().current().getVersion().getVersion()).isEqualTo("2");
 
         Integer applicationTableCount = jdbcTemplate.queryForObject(
                 """
@@ -33,12 +33,13 @@ class DatabaseMigrationIntegrationTests {
                 where table_schema = 'public'
                   and table_name in (
                     'admins', 'auth_sessions', 'booking', 'event', 'hosts',
-                    'mfa_challenges', 'review', 'stripe_webhook_events', 'users'
+                    'mfa_challenges', 'review', 'stripe_refunds',
+                    'stripe_webhook_events', 'users'
                   )
                 """,
                 Integer.class
         );
 
-        assertThat(applicationTableCount).isEqualTo(9);
+        assertThat(applicationTableCount).isEqualTo(10);
     }
 }

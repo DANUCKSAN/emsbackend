@@ -2,9 +2,11 @@ package com.sihe.emsbackend.service;
 
 import com.sihe.emsbackend.model.Booking;
 import com.sihe.emsbackend.model.Event;
+import com.sihe.emsbackend.model.StripeRefundRecord;
 import com.sihe.emsbackend.model.User;
 import com.sihe.emsbackend.repository.BookingRepository;
 import com.sihe.emsbackend.repository.EventRepository;
+import com.sihe.emsbackend.repository.StripeRefundRecordRepository;
 import com.sihe.emsbackend.repository.UserRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -42,6 +44,7 @@ public class BookingReservationService {
     private final EventRepository eventRepository;
     private final UserRepository userRepository;
     private final SeatLayoutService seatLayoutService;
+    private final StripeRefundRecordRepository stripeRefundRecordRepository;
     private TransactionTemplate transactionTemplate;
 
     @Value("${stripe.currency:aud}")
@@ -54,12 +57,14 @@ public class BookingReservationService {
             BookingRepository bookingRepository,
             EventRepository eventRepository,
             UserRepository userRepository,
-            SeatLayoutService seatLayoutService
+            SeatLayoutService seatLayoutService,
+            StripeRefundRecordRepository stripeRefundRecordRepository
     ) {
         this.bookingRepository = bookingRepository;
         this.eventRepository = eventRepository;
         this.userRepository = userRepository;
         this.seatLayoutService = seatLayoutService;
+        this.stripeRefundRecordRepository = stripeRefundRecordRepository;
     }
 
     @Autowired
@@ -376,6 +381,16 @@ public class BookingReservationService {
     }
 
     @Transactional(readOnly = true)
+    public Booking getOwnedBookingCheckout(Long bookingId, Long userId) {
+        Booking booking = bookingRepository.findById(bookingId)
+                .orElseThrow(() -> new IllegalArgumentException("Booking not found"));
+        if (!booking.getUser().getId().equals(userId)) {
+            throw new SecurityException("You cannot access this booking checkout");
+        }
+        return booking;
+    }
+
+    @Transactional(readOnly = true)
     public CancellationSnapshot getUserCancellation(Long bookingId, Long userId) {
         Booking booking = bookingRepository.findById(bookingId)
                 .orElseThrow(() -> new IllegalArgumentException("Booking not found"));
@@ -420,16 +435,11 @@ public class BookingReservationService {
             String reason
     ) {
         Booking booking = requireLockedBooking(bookingId);
-        if ("REFUNDED".equalsIgnoreCase(booking.getRefundStatus())) {
-            return booking;
-        }
-
+        StripeRefundRecord currentRefund = recordProviderRefund(
+                booking, refundId, gatewayStatus, refundedAmountMinor
+        );
         releaseInventory(booking);
-        String previousRefundStatus = booking.getRefundStatus();
-        boolean succeededGatewayStatus = "succeeded".equalsIgnoreCase(gatewayStatus);
-        if (refundId != null && !refundId.isBlank()
-                && (succeededGatewayStatus
-                || !"PARTIALLY_REFUNDED".equalsIgnoreCase(previousRefundStatus))) {
+        if (refundId != null && !refundId.isBlank()) {
             booking.setStripeRefundId(refundId);
         }
         booking.setCancelledAt(booking.getCancelledAt() == null ? utcNow() : booking.getCancelledAt());
@@ -437,40 +447,97 @@ public class BookingReservationService {
             booking.setCancellationReason(reason);
         }
 
-        long amountMinor = refundedAmountMinor == null ? 0 : Math.max(refundedAmountMinor, 0);
+        List<StripeRefundRecord> refundLedger = stripeRefundRecordRepository.findByBookingId(bookingId);
+        long succeededAmountMinor = refundLedger.stream()
+                .filter(refund -> "succeeded".equalsIgnoreCase(refund.getStatus()))
+                .map(StripeRefundRecord::getAmountMinor)
+                .filter(Objects::nonNull)
+                .reduce(0L, Math::addExact);
+        booking.setRefundAmount(toMajorUnits(succeededAmountMinor));
 
-        if ("succeeded".equalsIgnoreCase(gatewayStatus)) {
-            long effectiveRefundedMinor = Math.max(toMinorUnits(booking.getRefundAmount()), amountMinor);
-            booking.setRefundAmount(toMajorUnits(effectiveRefundedMinor));
-            boolean fullRefund = fullRefundKnown
+        boolean currentRefundSucceeded = "succeeded".equalsIgnoreCase(currentRefund.getStatus());
+        boolean fullRefund = currentRefundSucceeded
+                && (fullRefundKnown
                     || booking.getPaymentAmountMinor() == null
-                    || effectiveRefundedMinor >= booking.getPaymentAmountMinor();
-            if (fullRefund) {
-                booking.setStatus("REFUNDED");
-                booking.setRefundStatus("REFUNDED");
-                booking.setPaymentStatus("REFUNDED");
-                booking.setRefundedAt(utcNow());
-                booking.setNotificationMessage("Your booking was cancelled and the payment was refunded.");
-            } else {
-                booking.setStatus("CANCELLED");
-                booking.setRefundStatus("PARTIALLY_REFUNDED");
-                booking.setPaymentStatus("PARTIALLY_REFUNDED");
-                booking.setNotificationMessage("Your booking was cancelled and a partial refund was issued.");
-            }
-        } else if ("failed".equalsIgnoreCase(gatewayStatus) || "canceled".equalsIgnoreCase(gatewayStatus)) {
-            if (!"PARTIALLY_REFUNDED".equalsIgnoreCase(previousRefundStatus)) {
-                booking.setStatus("CANCELLED");
-                booking.setRefundStatus("FAILED");
-                booking.setNotificationMessage("Your booking was cancelled, but the refund needs manual review.");
-            }
+                    || succeededAmountMinor >= booking.getPaymentAmountMinor());
+        boolean hasPendingRefund = refundLedger.stream()
+                .anyMatch(refund -> isPendingRefundStatus(refund.getStatus()));
+
+        if (fullRefund || "REFUNDED".equalsIgnoreCase(booking.getRefundStatus())) {
+            booking.setStatus("REFUNDED");
+            booking.setRefundStatus("REFUNDED");
+            booking.setPaymentStatus("REFUNDED");
+            booking.setRefundedAt(booking.getRefundedAt() == null ? utcNow() : booking.getRefundedAt());
+            booking.setNotificationMessage("Your booking was cancelled and the payment was refunded.");
+        } else if (succeededAmountMinor > 0) {
+            booking.setStatus("CANCELLED");
+            booking.setRefundStatus("PARTIALLY_REFUNDED");
+            booking.setPaymentStatus("PARTIALLY_REFUNDED");
+            booking.setNotificationMessage("Your booking was cancelled and a partial refund was issued.");
+        } else if (hasPendingRefund) {
+            booking.setStatus("CANCELLED");
+            booking.setRefundStatus("PENDING");
+            booking.setNotificationMessage("Your booking was cancelled and the refund is processing.");
         } else {
-            if (!"PARTIALLY_REFUNDED".equalsIgnoreCase(previousRefundStatus)) {
-                booking.setStatus("CANCELLED");
-                booking.setRefundStatus("PENDING");
-                booking.setNotificationMessage("Your booking was cancelled and the refund is processing.");
-            }
+            booking.setStatus("CANCELLED");
+            booking.setRefundStatus("FAILED");
+            booking.setNotificationMessage("Your booking was cancelled, but the refund needs manual review.");
         }
         return bookingRepository.save(booking);
+    }
+
+    private StripeRefundRecord recordProviderRefund(
+            Booking booking,
+            String refundId,
+            String gatewayStatus,
+            Long refundedAmountMinor
+    ) {
+        if (refundId == null || refundId.isBlank()) {
+            throw new IllegalArgumentException("Stripe refund is missing its provider id");
+        }
+        if (refundedAmountMinor == null || refundedAmountMinor < 0) {
+            throw new IllegalArgumentException("Stripe refund is missing a valid amount");
+        }
+
+        StripeRefundRecord refund = stripeRefundRecordRepository.findById(refundId)
+                .orElseGet(StripeRefundRecord::new);
+        if (refund.getBooking() != null && !booking.getId().equals(refund.getBooking().getId())) {
+            throw new IllegalStateException("Stripe refund is already linked to a different booking");
+        }
+
+        refund.setRefundId(refundId);
+        refund.setBooking(booking);
+        refund.setAmountMinor(refundedAmountMinor);
+        refund.setStatus(monotonicRefundStatus(refund.getStatus(), gatewayStatus));
+        return stripeRefundRecordRepository.saveAndFlush(refund);
+    }
+
+    private String monotonicRefundStatus(String existingStatus, String incomingStatus) {
+        String normalizedIncoming = incomingStatus == null || incomingStatus.isBlank()
+                ? "pending"
+                : incomingStatus.trim().toLowerCase(Locale.ROOT);
+        if (existingStatus == null || existingStatus.isBlank()) {
+            return normalizedIncoming;
+        }
+        String normalizedExisting = existingStatus.trim().toLowerCase(Locale.ROOT);
+        return refundStatusRank(normalizedIncoming) > refundStatusRank(normalizedExisting)
+                ? normalizedIncoming
+                : normalizedExisting;
+    }
+
+    private int refundStatusRank(String status) {
+        return switch (status) {
+            case "succeeded" -> 3;
+            case "failed", "canceled" -> 2;
+            default -> 1;
+        };
+    }
+
+    private boolean isPendingRefundStatus(String status) {
+        return status != null
+                && !"succeeded".equalsIgnoreCase(status)
+                && !"failed".equalsIgnoreCase(status)
+                && !"canceled".equalsIgnoreCase(status);
     }
 
     @Transactional

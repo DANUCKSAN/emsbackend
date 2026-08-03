@@ -40,6 +40,12 @@ class ApiSecurityIntegrationTests {
     }
 
     @Test
+    void anonymousUsersCannotResumeCheckoutSessions() throws Exception {
+        mockMvc.perform(post("/api/payments/checkout-session/88/resume"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
     void hostReviewInboxIsNotPublic() throws Exception {
         mockMvc.perform(get("/api/reviews/host/1"))
                 .andExpect(status().isUnauthorized());

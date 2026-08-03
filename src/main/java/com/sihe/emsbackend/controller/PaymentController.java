@@ -78,6 +78,25 @@ public class PaymentController {
         }
     }
 
+    @PostMapping("/checkout-session/{bookingId}/resume")
+    public ResponseEntity<?> resumeCheckout(
+            Authentication authentication,
+            @PathVariable Long bookingId
+    ) {
+        try {
+            AuthenticatedPrincipal principal = requireUser(authentication);
+            return ResponseEntity.ok(stripePaymentService.resumeCheckout(bookingId, principal.getId()));
+        } catch (IllegalArgumentException exception) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(exception.getMessage());
+        } catch (SecurityException exception) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body(exception.getMessage());
+        } catch (IllegalStateException exception) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(exception.getMessage());
+        } catch (StripePaymentService.PaymentProviderException exception) {
+            return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(exception.getMessage());
+        }
+    }
+
     @PostMapping("/webhook")
     public ResponseEntity<String> webhook(
             @RequestBody String payload,

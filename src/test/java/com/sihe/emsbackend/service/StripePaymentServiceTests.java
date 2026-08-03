@@ -69,6 +69,8 @@ class StripePaymentServiceTests {
         verify(stripeGateway).createCheckout(params.capture(), any());
         assertThat(params.getValue().getExpiresAt()).isGreaterThan(before + (30 * 60));
         assertThat(params.getValue().getExpiresAt()).isLessThanOrEqualTo(before + (35 * 60) + 2);
+        assertThat(params.getValue().getCancelUrl())
+                .isEqualTo("https://events.example/event/10?payment=cancelled&booking_id=88");
         verify(bookingReservationService).attachCheckout(
                 88L,
                 "cs_123",
@@ -76,6 +78,49 @@ class StripePaymentServiceTests {
                 LocalDateTime.ofInstant(Instant.ofEpochSecond(providerExpiryEpoch), ZoneOffset.UTC)
         );
         assertThat(result.checkoutSessionId()).isEqualTo("cs_123");
+        assertThat(result.checkoutExpiresAt()).isEqualTo(
+                LocalDateTime.ofInstant(Instant.ofEpochSecond(providerExpiryEpoch), ZoneOffset.UTC)
+        );
+    }
+
+    @Test
+    void cancelledCustomerCanResumeAnOwnedOpenCheckout() throws Exception {
+        Booking booking = pendingBooking();
+        booking.setStripeCheckoutSessionId("cs_123");
+        booking.setStripeCheckoutUrl("https://checkout.stripe.test/cs_123");
+        when(bookingReservationService.getOwnedBookingCheckout(88L, 7L)).thenReturn(booking);
+
+        long providerExpiryEpoch = Instant.now().plusSeconds(1_800).getEpochSecond();
+        Session open = checkoutSession("cs_123", "open", "unpaid");
+        open.setUrl("https://checkout.stripe.test/cs_123");
+        open.setExpiresAt(providerExpiryEpoch);
+        when(stripeGateway.retrieveCheckout(eq("cs_123"), any())).thenReturn(open);
+        when(bookingReservationService.attachCheckout(eq(88L), eq("cs_123"), anyString(), any()))
+                .thenAnswer(invocation -> {
+                    booking.setStripeCheckoutUrl(invocation.getArgument(2));
+                    booking.setPaymentExpiresAt(invocation.getArgument(3));
+                    return booking;
+                });
+
+        StripePaymentService.CheckoutResult result = service.resumeCheckout(88L, 7L);
+
+        assertThat(result.requiresPayment()).isTrue();
+        assertThat(result.checkoutUrl()).isEqualTo("https://checkout.stripe.test/cs_123");
+        verify(stripeGateway).retrieveCheckout(eq("cs_123"), any());
+    }
+
+    @Test
+    void expiredCancelledCheckoutIsClosedLocallyInsteadOfBeingResumed() throws Exception {
+        Booking booking = pendingBooking();
+        booking.setStripeCheckoutSessionId("cs_expired");
+        when(bookingReservationService.getOwnedBookingCheckout(88L, 7L)).thenReturn(booking);
+        Session expired = checkoutSession("cs_expired", "expired", "unpaid");
+        when(stripeGateway.retrieveCheckout(eq("cs_expired"), any())).thenReturn(expired);
+
+        assertThatThrownBy(() -> service.resumeCheckout(88L, 7L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("expired");
+        verify(bookingReservationService).expirePayment("cs_expired", "EXPIRED");
     }
 
     @Test

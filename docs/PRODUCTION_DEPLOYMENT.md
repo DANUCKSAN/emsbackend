@@ -134,7 +134,8 @@ scanning and produces a software bill of materials.
 ## Database release process
 
 Flyway is the schema owner. The canonical fresh schema starts at
-`src/main/resources/db/migration/V1__create_eventhub_schema.sql`.
+`src/main/resources/db/migration/V1__create_eventhub_schema.sql`; later
+migrations, including the Stripe refund ledger in `V2`, are applied in order.
 Hibernate runs in `validate` mode after Flyway and fails startup if the migrated
 schema does not match the current entities. Automatic Flyway baselining and
 Flyway clean are deliberately disabled.
@@ -151,7 +152,7 @@ Flyway clean are deliberately disabled.
 4. Start exactly one release instance with traffic disabled,
    `FLYWAY_ENABLED=true`, and `JPA_DDL_AUTO=validate`. Flyway applies pending
    migrations before JPA starts.
-5. Confirm the logs report schema version `1`, check the
+5. Confirm the logs report the release's expected schema version (currently `2`), check the
    `flyway_schema_history` success row, and wait for the readiness endpoint.
 6. Run read/write smoke tests, then admit traffic and start the remaining API
    replicas. Later replicas may use `FLYWAY_ENABLED=false` after the controlled
@@ -175,7 +176,7 @@ Use a reviewed side-by-side migration instead:
 2. Clone the legacy database into a restricted staging environment. Inventory
    column types, collations, nulls, duplicate case-insensitive emails, orphaned
    foreign keys, invalid quantities/prices, and duplicate review/booking keys.
-3. Provision a separate empty target database and let Flyway apply `V1` normally.
+3. Provision a separate empty target database and let Flyway apply all migrations normally.
 4. Import with explicit column lists and dependency order: `admins`, `users`,
    `hosts`, `event`, `booking`, then `review`. Do not copy authentication sessions,
    MFA challenges, or webhook-deduplication records from another environment.
@@ -189,6 +190,8 @@ Use a reviewed side-by-side migration instead:
      the booking still holds inventory;
    - leave Stripe identifiers null unless they have been reconciled to the same
      live/test Stripe environment;
+   - do not invent `stripe_refunds` rows; import them only from reconciled Stripe
+     Refund objects using their real provider IDs, amounts, and statuses;
    - map legacy non-provider payment records to a manual-review payment state rather
      than claiming they were paid by Stripe.
 6. Set event versions to `0`, preserve primary keys, and reset each target
@@ -229,6 +232,7 @@ The payment integration uses these API routes:
 | Method and route | Purpose |
 | --- | --- |
 | `POST /api/payments/checkout-session` | Creates an authenticated, server-priced Checkout Session for a held booking. |
+| `POST /api/payments/checkout-session/{bookingId}/resume` | Revalidates and resumes an authenticated customer's still-open cancelled Checkout Session. |
 | `POST /api/payments/webhook` | Receives Stripe events and verifies the `Stripe-Signature` header. |
 | `GET /api/payments/checkout-session/{sessionId}` | Returns the authenticated customer's local checkout/order status. |
 
@@ -255,6 +259,10 @@ to an existing local order.
 Test at least successful, expired, failed, duplicate, delayed, and out-of-order
 event delivery. Replaying the same Stripe event must not issue a second ticket,
 decrement inventory twice, or create a second refund.
+
+Each Refund is stored in `stripe_refunds` by its Stripe `re_...` identifier.
+The booking refund total is derived from succeeded ledger rows, so multiple
+partial refunds and duplicate or out-of-order refund events are not double-counted.
 
 ### Production webhook
 
